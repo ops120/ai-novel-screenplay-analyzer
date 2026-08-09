@@ -329,6 +329,7 @@
 ## 8. 当前分支状态
 
 - 分支：`codex/entity-resolution-safety`。
+- 功能分支已提交并推送至 `origin/codex/entity-resolution-safety`，尚未合入 `main`。
 - 后端安全实体消歧、共享持久化、非破坏 cleanup、路由和备份 v2 已实现并通过后端验证。
 - 前端复核组件已接入 `App.jsx`，正式暂聚字段、pending badge、ESC/focus 和图谱刷新链路已通过测试及浏览器冒烟。
 - 提交范围已完成白名单审计；本地开发探针、启动脚本、真实项目导出和数据库伴随文件不会进入功能分支提交。
@@ -360,4 +361,5 @@
 - [ ] 加固并验证跨 event-loop / 多进程的全局 LLM 并发门控，或明确部署只使用单进程单 event-loop。
 - [x] 通过显式白名单确定交付范围，排除开发探针、临时启动脚本、真实项目导出和数据库伴随文件。
 - [x] 完成最终独立审查，Critical / Important / Minor 均为 0。
-- [ ] 提交并推送功能分支；是否合入 `main` 和切换标准服务端口由用户另行决定。
+- [x] 提交并推送功能分支至 `origin/codex/entity-resolution-safety`。
+- [ ] 是否合入 `main` 和切换标准服务端口由用户另行决定。
