@@ -137,6 +137,23 @@ class ProjectTextApiTest(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(res.json()["chars"], len(text))
 
+    def test_detect_chapter_ranges_rejects_body_fragment_words(self):
+        """\u6b63\u6587\u4e2d\u7684\u201c\u6b21\u5e8f/\u987a\u5e8f/\u79e9\u5e8f/\u5e8f\u5e55\u201d\u7b49\u8bcd\u4e0d\u8bef\u8bc6\u522b\u4e3a\u7ae0\u8282\u3002"""
+        import main as _main
+        text = "\u6709\u6b21\u5e8f\u7684\u5185\u5bb9\n\u987a\u5e8f\u672c\u5e94\u8be5\u662f\u6b63\u6587\n\u5e02\u573a\u79e9\u5e8f\u7a33\u5b9a\n\u62c9\u5f00\u5e8f\u5e55\u7684\u65f6\u523b\n"
+        ranges = _main._detect_chapter_ranges(text)
+        self.assertEqual(ranges, [])
+
+    def test_detect_chapter_ranges_recognizes_standalone_markers(self):
+        """\u72ec\u7acb\u201c\u5e8f\u201d\u201c\u6954\u5b50\u201d\u201c\u5f15\u5b50\u201d\u6807\u8bb0\u4ecd\u80fd\u6b63\u5e38\u8bc6\u522b\u3002"""
+        import main as _main
+        text = "\u5e8f\n\u8fd9\u662f\u5e8f\u8a00\u3002\n\u6954\u5b50\n\u8fd9\u662f\u6954\u5b50\u3002\n  \u5f15\u5b50 \u5929\u5730\n\u5185\u5bb9\n\u7b2c\u4e00\u7ae0 \u6b63\u6587\n\u7ee7\u7eed"
+        ranges = _main._detect_chapter_ranges(text)
+        self.assertEqual(len(ranges), 4)
+        self.assertEqual(ranges[0]["chapter"], "\u5e8f")
+        self.assertEqual(ranges[1]["chapter"], "\u6954\u5b50")
+        self.assertEqual(ranges[2]["chapter"], "\u5f15\u5b50 \u5929\u5730")
+        self.assertEqual(ranges[3]["chapter"], "\u7b2c\u4e00\u7ae0 \u6b63\u6587")
 if __name__ == "__main__":
     unittest.main()
 

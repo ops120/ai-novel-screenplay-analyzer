@@ -47,8 +47,12 @@ frontend/.vite/
 # 数据库（不提交到 Git）
 storymap.db
 storymap.db-journal
+storymap.db-wal
+storymap.db-shm
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 

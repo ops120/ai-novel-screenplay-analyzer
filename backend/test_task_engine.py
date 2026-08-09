@@ -330,6 +330,69 @@ class TaskEngineApiTest(unittest.TestCase):
             self.assertEqual(t["totalChunks"], 10)
             self.assertFalse(t["degraded"])
 
+    def test_runner_uses_shared_idempotent_raw_persistence_and_keeps_direction(self):
+        import main
+        from main import AnalyzeEdge, AnalyzeNode, AnalyzeResponse
+
+        text = "ab"
+        updated = _put_text(self.client, self.pid, text)
+        self.assertEqual(updated.status_code, 200, updated.text)
+
+        async def fake_analyze(_req):
+            return AnalyzeResponse(
+                nodes=[
+                    AnalyzeNode(id="local-a", label="a", start=0, end=1),
+                    AnalyzeNode(id="local-b", label="b", start=1, end=2),
+                ],
+                edges=[
+                    AnalyzeEdge(
+                        source="local-b", target="local-a", label="points-to",
+                        start=0, end=2,
+                    ),
+                ],
+            )
+
+        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+            response = self.client.post(
+                f"/api/projects/{self.pid}/tasks",
+                json={
+                    "kind": "analyze",
+                    "chunk_size": len(text),
+                    "concurrency": 1,
+                    "llm_model_id": self.llm_id,
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self._wait_terminal(response.json()["taskId"], timeout_s=10)
+
+        conn = main.get_db()
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM entity_node_observations WHERE project_id=?",
+                (self.pid,),
+            ).fetchone()[0], 2)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM entity_edge_observations WHERE project_id=?",
+                (self.pid,),
+            ).fetchone()[0], 1)
+            edge = conn.execute(
+                "SELECT source,target,occurrence FROM edges WHERE project_id=?",
+                (self.pid,),
+            ).fetchone()
+            source_label = conn.execute(
+                "SELECT label FROM nodes WHERE project_id=? AND id=?",
+                (self.pid, edge["source"]),
+            ).fetchone()[0]
+            target_label = conn.execute(
+                "SELECT label FROM nodes WHERE project_id=? AND id=?",
+                (self.pid, edge["target"]),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+        self.assertEqual((source_label, target_label), ("b", "a"))
+        self.assertEqual(edge["occurrence"], 1)
+
     def test_runner_three_429s_marks_degraded(self):
         import main
         from main import AnalyzeResponse

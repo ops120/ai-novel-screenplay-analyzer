@@ -19,6 +19,7 @@
 - **章节脉络**：自动识别章节并按上下文切分长文本，保留章节信息和切片进度。
 - **关系演化**：追踪同一对人物在不同章节中的关系变化。
 - **人物档案**：查看人物的关系数、出现章节、关键事件和可追溯关系信息。
+- **安全实体消歧**：原始人物与关系不因消歧被删除；在解析视图中复核疑似同一人物，并可接受、拒绝或撤销决定。
 - **关系行数**：关系描述支持 1/2/3/5 行切换，长文本说明不被截断。
 - **多模型接入**：支持 OpenAI-compatible、火山方舟和阿里百炼协议。
 - **可靠长任务**：支持暂停、继续、失败切片重试、限流降并发和刷新后恢复。
@@ -151,6 +152,12 @@ MiniMax M3 等兼容 OpenAI 接口的模型，可选择 `openai` 协议并填写
 
 ![高级功能：人物档案](demo/%E9%AB%98%E7%BA%A7%E5%8A%9F%E8%83%BD%20%E4%BA%BA%E7%89%A9%E6%A1%A3%E6%A1%88.png)
 
+#### 安全实体消歧
+
+系统始终保留模型提取的原始人物与关系，默认通过 `resolved` 解析视图展示已确认映射，不会为“去重”直接改写或删除原始图。疑似同一人物会进入复核列表：只有原文中的直接同句身份陈述，或已验证且无冲突的稳定别名，才允许自动确认；宗门、描述、相邻出现和关系网络等软线索只用于排序与人工复核。
+
+复核时可以选择“只映射本次人物”或同时注册可复用别名，也可以拒绝候选、撤销既有决定。为控制同名节点数量，系统可先做仅影响显示的同名暂聚；暂聚不代表身份已确认，成员可在复核面板中显式拆分。
+
 #### 次数和范围
 
 按人物出现次数与章节范围筛选图谱，快速聚焦核心人物与关键关系：
@@ -212,6 +219,8 @@ npm run check:api-endpoints
 - 默认数据库：仓库根目录 `storymap.db`。
 - 可通过 `STORYMAP_DB` 指定数据库路径。
 - API Key 和项目数据保存在本地 SQLite 数据库中，不会由 README 或前端源码提供。
+- 实体消歧保留非破坏性的原始观察；解析映射与原始图分层保存，可随时查看 `raw` 原始视图。
+- 接受、拒绝、别名注册、暂聚拆分和撤销均使用版本校验并保留审计记录；自动判断所依据的原文位置与证据一并保存，便于复核。
 - 建议定期使用项目导出功能备份数据，并在公开仓库中忽略数据库文件和密钥文件。
 
 常用后端环境变量：
@@ -250,7 +259,13 @@ npm run check:api-endpoints
 主要接口包括：
 
 - `/api/projects`：项目创建、查询、更新、删除、导入和导出
+- `/api/projects/{id}/data?view=raw|resolved`：读取非破坏性的原始图或实体消歧后的解析视图
 - `/api/projects/{id}/analyze`：提交文本分析任务
+- `GET /api/projects/{id}/entity-resolutions`：按状态查询疑似人物与复核记录
+- `POST /api/projects/{id}/entity-resolutions/scan`：扫描新的实体消歧候选
+- `PATCH /api/projects/{id}/entity-resolutions/{resolution_id}`：接受、拒绝或拆分暂聚结果。请求体字段：`action`、`expected_version`、`canonical_node_id`（人工指定规范人物，必须属于候选对端点之一）、`map_occurrence`、`register_alias`、`alias_kind`、`override_blockers`、`reason`、`source_node_ids`（拆分时使用）
+- `POST /api/projects/{id}/entity-resolutions/{resolution_id}/undo`：撤销一次消歧决定，请求体字段：`expected_version`、`reason`
+- `POST /api/projects/{id}/cleanup`：兼容旧客户端的非破坏扫描入口，不再直接合并或删除原始节点与关系
 - `/api/llm-models`：模型配置管理与连接测试
 - `/api/task-progress`：长任务进度保存、恢复和清理
 

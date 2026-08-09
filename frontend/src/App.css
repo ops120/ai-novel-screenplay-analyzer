@@ -39,6 +39,337 @@
   /* 用 grid 行/列线模拟外框分隔；外层无 padding，与 mockup 视觉一致 */
 }
 
+/* ==================== 人物身份复核抽屉 ==================== */
+.nl-entity-review-drawer {
+  width: min(620px, 100vw);
+  max-width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  border-radius: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.nl-entity-review-drawer .nl-config-modal-header {
+  flex: 0 0 auto;
+}
+
+.nl-resolution-subtitle {
+  margin: 2px 0 0;
+  color: var(--ink-faint);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.nl-resolution-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--ink-faint);
+  font-size: 11px;
+}
+
+.nl-resolution-toolbar-button {
+  white-space: nowrap;
+}
+
+.nl-resolution-toolbar-button strong {
+  display: inline-flex;
+  min-width: 18px;
+  height: 18px;
+  margin-left: 4px;
+  padding: 0 5px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+}
+
+.nl-resolution-list {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 18px 28px;
+  overflow-y: auto;
+}
+
+.nl-resolution-card {
+  padding: 16px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  box-shadow: 0 1px 3px rgba(20, 20, 20, 0.04);
+}
+
+.nl-resolution-card h4 {
+  margin: 0 0 6px;
+  color: var(--ink-soft);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.nl-resolution-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.nl-resolution-pair {
+  display: grid;
+  flex: 1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.nl-resolution-person {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  cursor: pointer;
+}
+
+.nl-resolution-person span {
+  min-width: 0;
+}
+
+.nl-resolution-person strong,
+.nl-resolution-person small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.nl-resolution-person small {
+  margin-top: 2px;
+  color: var(--ink-faint);
+  font-size: 10px;
+}
+
+.nl-resolution-score {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  border-radius: var(--r-sm);
+  background: var(--gold-soft);
+  color: var(--gold);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.nl-resolution-reasons {
+  margin-top: 14px;
+}
+
+.nl-resolution-reasons ul,
+.nl-resolution-blockers ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.nl-resolution-evidence {
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+}
+
+.nl-resolution-evidence blockquote {
+  margin: 7px 0;
+  padding: 9px 11px;
+  border-left: 3px solid var(--gold);
+  background: var(--surface-2);
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+}
+
+.nl-resolution-evidence cite {
+  display: block;
+  margin-top: 5px;
+  color: var(--ink-faint);
+  font-size: 10px;
+  font-style: normal;
+}
+
+.nl-resolution-blockers {
+  margin-top: 12px;
+  padding: 11px 12px;
+  border: 1px solid #e3c892;
+  border-radius: var(--r-sm);
+  background: var(--gold-soft);
+  color: var(--ink-soft);
+}
+
+.nl-resolution-blockers p {
+  margin: 7px 0 0;
+}
+
+.nl-resolution-alias-note {
+  font-weight: 600;
+}
+
+.nl-resolution-override-details {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid rgba(168, 121, 57, 0.25);
+}
+
+.nl-resolution-override-details summary {
+  color: var(--ink);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.nl-resolution-override {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 8px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.nl-resolution-mode {
+  display: grid;
+  gap: 7px;
+  margin: 14px 0 0;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+
+.nl-resolution-mode legend {
+  padding: 0 5px;
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.nl-resolution-mode label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.nl-resolution-mode select {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.nl-resolution-mode p {
+  margin: 2px 0 0;
+  color: var(--ink-faint);
+  font-size: 10px;
+}
+
+.nl-resolution-provisional {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 11px;
+  padding: 10px 12px;
+  border: 1px dashed var(--ink-faint);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+
+.nl-resolution-provisional p {
+  margin: 2px 0 0;
+  color: var(--ink-faint);
+  font-size: 10px;
+}
+
+.nl-resolution-reason-input {
+  display: grid;
+  gap: 5px;
+  margin-top: 12px;
+  color: var(--ink-soft);
+  font-size: 11px;
+}
+
+.nl-resolution-reason-input textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: var(--sans);
+}
+
+.nl-resolution-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 13px;
+}
+
+.nl-resolution-undo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 18px;
+  border-bottom: 1px solid #b9d5c0;
+  background: #edf6ef;
+  color: var(--ok);
+}
+
+.nl-resolution-undo button {
+  border: 0;
+  background: transparent;
+  color: var(--ok);
+  font-weight: 700;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.nl-resolution-error {
+  padding: 9px 18px;
+  border-bottom: 1px solid #e7b9bd;
+  background: var(--accent-soft);
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
+.nl-resolution-empty {
+  padding: 40px 18px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-md);
+  color: var(--ink-faint);
+  text-align: center;
+}
+
+@media (max-width: 620px) {
+  .nl-resolution-pair {
+    grid-template-columns: 1fr;
+  }
+
+  .nl-resolution-card-head,
+  .nl-resolution-provisional,
+  .nl-resolution-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .nl-resolution-score {
+    align-self: flex-start;
+  }
+}
+
 /* ==================== 顶栏 ==================== */
 .nl-topbar {
   grid-column: 1 / -1;
@@ -2009,4 +2340,16 @@ mark {
   cursor: pointer;
 }
 .text-file-input-native:disabled { cursor: not-allowed; }
+
+/* Keep the review drawer wider than the generic configuration drawer. */
+.nl-config-modal.nl-entity-review-drawer {
+  width: min(620px, 100vw);
+  max-width: 100vw;
+  border-radius: 0;
+}
+
+.nl-config-modal-body.nl-resolution-list {
+  min-height: 0;
+  padding: 14px 18px 28px;
+}
 

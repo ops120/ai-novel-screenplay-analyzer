@@ -54,7 +54,15 @@ v9.1 稳定性 hotfix（v9 实测：_lookup_llm_model 间歇抛 "no such table: 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, ConfigDict, AliasChoices, ValidationError, field_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from openai import OpenAI
 from typing import Optional, List, Any
 import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
@@ -64,6 +72,7 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
+import entity_resolution
 
 app = FastAPI()
 
@@ -91,6 +100,10 @@ app.add_middleware(
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10MB
 # v25-fix：大文本进度断点专用通道。999 测试文本约 15MB，留 4x 余量给长卷。
 SPECIAL_LARGE_PUT_LIMIT_BYTES = 64 * 1024 * 1024  # 64MB
+# Fernet adds base64 and authentication overhead. A backup of a project that
+# fits the 64MB authoritative-text channel therefore needs a larger, but still
+# bounded, restore channel.
+BACKUP_IMPORT_LIMIT_BYTES = 128 * 1024 * 1024  # 128MB
 
 
 def _maybe_add_cors_headers(response: JSONResponse, request: Request) -> JSONResponse:
@@ -114,6 +127,8 @@ def _body_size_limit_for(request: Request) -> int:
             and (request.url.path.startswith("/api/task-progress/")
                  or request.url.path.endswith("/text"))):
         return SPECIAL_LARGE_PUT_LIMIT_BYTES
+    if request.method == "POST" and request.url.path == "/api/projects/import":
+        return BACKUP_IMPORT_LIMIT_BYTES
     return MAX_BODY_BYTES
 
 
@@ -300,8 +315,31 @@ def init_db():
             encoding TEXT NOT NULL DEFAULT 'utf-8',
             chars INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL DEFAULT 0,
+            revision INTEGER NOT NULL DEFAULT 1,
+            content_hash TEXT NOT NULL DEFAULT '',
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         )''')
+        for ddl in (
+            "ALTER TABLE project_text ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE project_text ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
+        ):
+            try:
+                conn.execute(ddl)
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    raise
+        for row in conn.execute(
+            "SELECT project_id,text,revision,content_hash FROM project_text"
+        ).fetchall():
+            revision = max(int(row["revision"] or 1), 1)
+            content_hash = entity_resolution.text_hash(row["text"])
+            if revision != row["revision"] or content_hash != (row["content_hash"] or ""):
+                conn.execute(
+                    "UPDATE project_text SET revision=?,content_hash=? WHERE project_id=?",
+                    (revision, content_hash, row["project_id"]),
+                )
+
+        entity_resolution.init_schema(conn)
 
         # v26.3：失败切片记录表——替换前端 localStorage 持久化。
         # 每项目一行；chunks 存 JSON 数组 [{chunkIndex, message, status?}]。
@@ -434,8 +472,16 @@ class AnalyzeNode(BaseModel):
     label: str = Field(..., max_length=100)
     sect: Optional[str] = Field(None, max_length=200)
     chapter: Optional[str] = Field("", max_length=200)
+    start: Optional[int] = Field(None, ge=0)
+    end: Optional[int] = Field(None, ge=0)
 
     _v_id = field_validator("id")(_reject_proto_keyword)
+
+    @model_validator(mode="after")
+    def _validate_span_bounds(self):
+        if self.start is not None and self.end is not None and self.end < self.start:
+            raise ValueError("end must be greater than or equal to start")
+        return self
 
 
 class AnalyzeEdge(BaseModel):
@@ -444,9 +490,17 @@ class AnalyzeEdge(BaseModel):
     target: str = Field(..., max_length=64, pattern=r"^[^\s,]+$")
     label: str = Field("关联", max_length=200)
     chapter: Optional[str] = Field("", max_length=200)
+    start: Optional[int] = Field(None, ge=0)
+    end: Optional[int] = Field(None, ge=0)
 
     _v_source = field_validator("source")(_reject_proto_keyword)
     _v_target = field_validator("target")(_reject_proto_keyword)
+
+    @model_validator(mode="after")
+    def _validate_span_bounds(self):
+        if self.start is not None and self.end is not None and self.end < self.start:
+            raise ValueError("end must be greater than or equal to start")
+        return self
 
 
 class AnalyzeResponse(BaseModel):
@@ -495,6 +549,42 @@ class ImportPayload(BaseModel):
     project: ImportProject = Field(default_factory=ImportProject)
     nodes: List[ImportNode] = Field(default_factory=list, max_length=2000)
     edges: List[ImportEdge] = Field(default_factory=list, max_length=5000)
+
+
+BACKUP_SCHEMA_VERSION = 2
+BACKUP_RESOLUTION_TABLES = (
+    "entity_node_observations",
+    "entity_edge_observations",
+    "entity_resolution_evidence",
+    "entity_aliases",
+    "entity_canonical_mappings",
+    "entity_resolution_candidates",
+    "entity_resolution_events",
+    "entity_resolution_state",
+    "entity_resolution_scans",
+    "entity_cannot_links",
+    "entity_provisional_names",
+    "entity_provisional_memberships",
+    "entity_legacy_backfills",
+)
+# 请求体还有 10MB 总上限；行上限用于阻断极端的小行数组攻击。
+BACKUP_TABLE_ROW_LIMITS = {
+    "nodes": 100_000,
+    "edges": 500_000,
+    "entity_node_observations": 500_000,
+    "entity_edge_observations": 500_000,
+    "entity_resolution_evidence": 200_000,
+    "entity_aliases": 200_000,
+    "entity_canonical_mappings": 200_000,
+    "entity_resolution_candidates": 200_000,
+    "entity_resolution_events": 500_000,
+    "entity_resolution_state": 1,
+    "entity_resolution_scans": 100_000,
+    "entity_cannot_links": 200_000,
+    "entity_provisional_names": 200_000,
+    "entity_provisional_memberships": 500_000,
+    "entity_legacy_backfills": 100_000,
+}
 
 
 # ==================== 备份加密 ====================
@@ -681,8 +771,12 @@ async def _analyze_with_llm(req: AnalyzeRequest) -> AnalyzeResponse:
                 "【重要】上一次输出无法解析，错误信息：\n"
                 f"{last_err}\n"
                 '必须只输出一个 JSON 对象，格式严格为：'
-                '{"nodes":[{"id":"han_li","label":"韩立","sect":"黄枫谷"}],'
-                '"edges":[{"source":"han_li","target":"nan_gong_wan","label":"道侣"}]}，'
+                '{"nodes":[{"id":"hanli","label":"韩立","sect":"黄枫谷",'
+                '"start":0,"end":2}],'
+                '"edges":[{"source":"hanli","target":"nangongwan","label":"道侣",'
+                '"start":0,"end":8}]}。'
+                "start/end 是相对不包含章节前缀的原始切片正文的 0 起始半开区间；"
+                "node.label 必须与该区间逐字一致，无法确定时同时省略 start 和 end。"
                 "不要输出 Markdown 代码块、解释文字或多余字段。"
             )
     raise HTTPException(status_code=422, detail={
@@ -726,6 +820,33 @@ def _load_project_text(pid: str) -> str:
         conn.close()
 
 
+def _load_project_text_record(pid: str) -> dict:
+    """Load authoritative text metadata used by safe raw-occurrence writes."""
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT text,revision,content_hash FROM project_text WHERE project_id=?",
+            (pid,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail={
+            "status": "error", "error": "project_text_not_found",
+            "message": f"项目 {pid!r} 尚未导入原文",
+        })
+    result = dict(row)
+    actual_hash = entity_resolution.text_hash(result["text"])
+    if result.get("content_hash") and result["content_hash"] != actual_hash:
+        raise HTTPException(status_code=409, detail={
+            "status": "error", "error": "project_text_hash_mismatch",
+            "message": "项目原文哈希校验失败，请重新上传原文",
+        })
+    result["content_hash"] = actual_hash
+    result["revision"] = max(int(result.get("revision") or 1), 1)
+    return result
+
+
 
 # ==================== v26.2 章节识别（与 frontend/src/chapterSplitter.js 100% 对齐）====================
 # 移植自 JS chapterSplitter.js，保证后端切片元数据与前端章节边界一致。
@@ -737,9 +858,9 @@ _ZH_NUM = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
 _CHAPTER_PATTERNS = [
     r"^[^\n]{0,30}?第([零〇一二三四五六七八九十百千]+)章[ 　 ]*([^\n\r]{0,30})",
     r"^[^\n]{0,30}?第([零〇一二三四五六七八九十百千]+)回[ 　 ]*([^\n\r]{0,30})",
-    r"^[^\n]{0,30}?(序章|序言)[ 　 ]*([^\n\r]{0,30})?",
-    r"^[^\n]{0,30}?序[ 　 ]*([^\n\r]{0,30})?",
-    r"^[^\n]{0,30}?(楔子|引子|终章)[ 　 ]*([^\n\r]{0,30})?",
+    r"^[ \t　]{0,8}?(序章|序言)[ 　 ]*([^\n\r]{0,30})?",
+    r"^[ \t　]{0,8}?序[ 　 ]*([^\n\r]{0,30})?",
+    r"^[ \t　]{0,8}?(楔子|引子|终章)[ 　 ]*([^\n\r]{0,30})?",
 ]
 
 
@@ -764,9 +885,9 @@ def _format_chapter(match_text, group1, group2):
         tag = m.group(2)
         title = match_text[m.end():].strip()
         return f"第{num}{tag} {title}" if title else f"第{num}{tag}"
-    # 序/序章/序言：从去前缀后的 body 判 tag
+    # 序/序章/序言/楔子/引子/终章：标记位于行首（可能带前导空白），直接解析。
     import re as _re2
-    body = _re2.sub(r"^[^\n]{0,30}?", "", match_text)
+    body = _re2.sub(r"^\s+", "", match_text)
     if body.startswith("序"):
         if body.startswith(("序章", "序言")):
             tag = body[:2]
@@ -774,9 +895,8 @@ def _format_chapter(match_text, group1, group2):
             tag = "序"
         title = body[len(tag):].strip()
         return f"{tag} {title}" if title else tag
-    # 楔子/引子/终章 等
-    tag = body[:2]
-    title = (group1 or "").strip()
+    tag = (group1 or body[:2]).strip()
+    title = (group2 or "").strip()
     return f"{tag} {title}" if title else tag
 
 
@@ -862,11 +982,111 @@ class ProjectTextOut(BaseModel):
     updatedAt: int
 
 
+class EntityResolutionDecisionIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    action: str = Field(..., pattern=r"^(accept|reject|reopen|split_provisional)$")
+    expected_version: int = Field(..., ge=0)
+    canonical_node_id: Optional[str] = Field(None, max_length=128)
+    map_occurrence: bool = True
+    register_alias: bool = False
+    alias_kind: Optional[str] = Field(None, max_length=64)
+    override_blockers: bool = False
+    source_node_ids: List[str] = Field(default_factory=list, max_length=10_000)
+    reason: str = Field("", max_length=2000)
+
+
+class EntityResolutionUndoIn(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    expected_version: int = Field(..., ge=0)
+    reason: str = Field("", max_length=2000)
+
+
 def _canonical_direction(source: str, target: str, label_of: dict):
     """按人物名字典序规范化边方向——A→B 和 B→A 落到同一条边。"""
     a = (label_of.get(source, source), source)
     b = (label_of.get(target, target), target)
     return (source, target) if a <= b else (target, source)
+
+
+def _project_graph_projection(conn, pid: str) -> tuple[list[dict], list[dict], dict]:
+    raw_nodes = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM nodes WHERE project_id=?", (pid,)
+        ).fetchall()
+    ]
+    node_ids = {node["id"] for node in raw_nodes}
+    raw_edges = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM edges WHERE project_id=?", (pid,)
+        ).fetchall()
+        if row["source"] in node_ids and row["target"] in node_ids
+    ]
+    mappings = [
+        dict(row)
+        for row in conn.execute(
+            """SELECT source_node_id,canonical_node_id,mapping_kind,active
+               FROM entity_canonical_mappings
+               WHERE project_id=? AND active=1""",
+            (pid,),
+        ).fetchall()
+    ]
+    aliases = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM entity_aliases WHERE project_id=? AND active=1",
+            (pid,),
+        ).fetchall()
+    ]
+    provisional_names = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM entity_provisional_names WHERE project_id=? AND active=1",
+            (pid,),
+        ).fetchall()
+    ]
+    provisional_memberships = [
+        dict(row)
+        for row in conn.execute(
+            """SELECT * FROM entity_provisional_memberships
+               WHERE project_id=? AND active=1""",
+            (pid,),
+        ).fetchall()
+    ]
+    projection = entity_resolution.build_resolved_graph(
+        raw_nodes,
+        raw_edges,
+        mappings=mappings,
+        aliases=aliases,
+        provisional_names=provisional_names,
+        provisional_memberships=provisional_memberships,
+    )
+    return raw_nodes, raw_edges, projection
+
+
+def _resolution_summary(conn, pid: str) -> dict:
+    counts = {
+        row["status"]: int(row["count"])
+        for row in conn.execute(
+            """SELECT status,COUNT(*) AS count
+               FROM entity_resolution_candidates
+               WHERE project_id=? GROUP BY status""",
+            (pid,),
+        ).fetchall()
+    }
+    state = entity_resolution.get_resolution_state(conn, pid)
+    return {
+        "pending": counts.get("pending", 0),
+        "accepted": counts.get("accepted", 0),
+        "rejected": counts.get("rejected", 0),
+        "undone": counts.get("undone", 0),
+        "total": sum(counts.values()),
+        "version": int(state["version"]),
+        "projectGeneration": int(state["project_generation"]),
+        "scanStatus": state["scan_status"],
+        "scanError": state["scan_error"],
+    }
 
 
 # ==================== 项目接口 ====================
@@ -906,7 +1126,12 @@ def list_projs():
                 ) AS lastUpdateAt
             FROM projects p
         """).fetchall()
-        return [dict(r) for r in rows]
+        projects = [dict(r) for r in rows]
+        for project in projects:
+            _, _, projection = _project_graph_projection(conn, project["id"])
+            project["nodeCount"] = len(projection["nodes"])
+            project["edgeCount"] = len(projection["edges"])
+        return projects
     finally:
         conn.close()
 
@@ -1000,29 +1225,39 @@ def rename_proj(pid: str, p: ProjectIn):
 
 
 @app.get("/api/projects/{pid}/data")
-def get_data(pid: str):
+def get_data(pid: str, view: str = "resolved"):
+    if view not in {"resolved", "raw"}:
+        raise HTTPException(status_code=422, detail={
+            "status": "error",
+            "error": "invalid_graph_view",
+            "message": "view must be resolved or raw",
+        })
     conn = get_db()
     try:
-        nodes = [dict(r) for r in conn.execute("SELECT * FROM nodes WHERE project_id=?", (pid,)).fetchall()]
-        edges = [dict(r) for r in conn.execute("SELECT * FROM edges WHERE project_id=?", (pid,)).fetchall()]
+        project = conn.execute(
+            "SELECT 1 FROM projects WHERE id=?", (pid,)
+        ).fetchone()
+        if project is None:
+            raise HTTPException(status_code=404, detail={
+                "status": "error", "error": "project_not_found",
+                "message": f"project {pid!r} not found",
+            })
+        raw_nodes, raw_edges, projection = _project_graph_projection(conn, pid)
+        summary = _resolution_summary(conn, pid)
     finally:
         conn.close()
-
-    node_ids = {n['id'] for n in nodes}
-    valid_edges = []
-    invalid_count = 0
-
-    for edge in edges:
-        if edge['source'] in node_ids and edge['target'] in node_ids:
-            valid_edges.append(edge)
-        else:
-            invalid_count += 1
-            print(f"⚠️ 发现无效边: {edge['id']}, source={edge['source']}, target={edge['target']}")
-
-    if invalid_count > 0:
-        print(f"✓ 过滤了 {invalid_count} 条无效边")
-
-    return {"nodes": nodes, "edges": valid_edges}
+    nodes = raw_nodes if view == "raw" else projection["nodes"]
+    edges = raw_edges if view == "raw" else projection["edges"]
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "timeline": projection["timeline"],
+        "canonicalNodeMap": projection["canonicalNodeMap"],
+        "provisionalDisplayGroupMap": projection["provisionalDisplayGroupMap"],
+        "resolutionWarnings": projection["resolutionWarnings"],
+        "resolutionSummary": summary,
+        "view": view,
+    }
 
 
 # ==================== v26.1 项目原文（导入只上传一次） ====================
@@ -1036,7 +1271,12 @@ def put_project_text(pid: str, body: ProjectTextIn):
     - 重复 PUT：覆盖式 UPSERT
     """
     conn = get_db()
+    now_ms = int(time.time() * 1000)
+    chars = len(body.text)
+    encoding = body.encoding or "utf-8"
+    content_hash = entity_resolution.text_hash(body.text)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         exists = conn.execute(
             "SELECT 1 FROM projects WHERE id=?", (pid,)
         ).fetchone()
@@ -1045,25 +1285,65 @@ def put_project_text(pid: str, body: ProjectTextIn):
                 "status": "error", "error": "project_not_found",
                 "message": f"项目 {pid!r} 不存在",
             })
-        chars = len(body.text)
-        conn.execute('''
-            INSERT INTO project_text (project_id, text, encoding, chars, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(project_id) DO UPDATE SET
-                text=excluded.text,
-                encoding=excluded.encoding,
-                chars=excluded.chars,
-                updated_at=excluded.updated_at
-        ''', (pid, body.text, body.encoding or "utf-8", chars, int(time.time() * 1000)))
-        conn.commit()
+        current = conn.execute(
+            "SELECT revision,content_hash FROM project_text WHERE project_id=?",
+            (pid,),
+        ).fetchone()
+        if current is None:
+            revision = 1
+            conn.execute(
+                """INSERT INTO project_text
+                   (project_id,text,encoding,chars,updated_at,revision,content_hash)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (pid, body.text, encoding, chars, now_ms, revision, content_hash),
+            )
+            entity_resolution.ensure_resolution_state(conn, pid)
+            conn.execute(
+                """UPDATE entity_resolution_state
+                   SET version=version+1,
+                       project_generation=project_generation+1,
+                       scan_status='pending',scan_error='',text_revision=?,updated_at=?
+                   WHERE project_id=?""",
+                (revision, str(now_ms), pid),
+            )
+        elif (current["content_hash"] or "") == content_hash:
+            revision = max(int(current["revision"] or 1), 1)
+            conn.execute(
+                """UPDATE project_text
+                   SET encoding=?,chars=?,updated_at=?,content_hash=?
+                   WHERE project_id=?""",
+                (encoding, chars, now_ms, content_hash, pid),
+            )
+        else:
+            state = entity_resolution.ensure_resolution_state(conn, pid)
+            result = entity_resolution.replace_authoritative_text(
+                conn,
+                pid,
+                body.text,
+                expected_text_revision=max(int(current["revision"] or 1), 1),
+                expected_version=int(state["version"]),
+            )
+            revision = int(result["text_revision"])
+            conn.execute(
+                """UPDATE project_text
+                   SET encoding=?,chars=?,updated_at=? WHERE project_id=?""",
+                (encoding, chars, now_ms, pid),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
     return {
         "status": "success",
         "projectId": pid,
         "chars": chars,
-        "encoding": body.encoding,
-        "updatedAt": int(time.time() * 1000),
+        "encoding": encoding,
+        "updatedAt": now_ms,
+        "textRevision": revision,
+        "contentHash": content_hash,
     }
 
 
@@ -1332,69 +1612,273 @@ def _grouped_duplicate_labels(conn, pid: str):
     return conn.execute(sql, (pid,)).fetchall()
 
 
-@app.post("/api/projects/{pid}/cleanup")
-def cleanup_duplicates(pid: str):
-    """清理重复节点和孤立边（含 A→B/B→A 反向重复合并）。"""
+def _require_resolution_project(conn, pid: str) -> None:
+    if conn.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone() is None:
+        raise HTTPException(status_code=404, detail={
+            "status": "error",
+            "error": "project_not_found",
+            "message": f"project {pid!r} not found",
+        })
+
+
+def _resolution_service_http_error(conn, pid: str, error: Exception) -> HTTPException:
+    if isinstance(error, KeyError):
+        return HTTPException(status_code=404, detail={
+            "status": "error",
+            "error": "resolution_not_found",
+            "message": str(error),
+        })
+    state = entity_resolution.get_resolution_state(conn, pid)
+    actual_version = int(state["version"])
+    conflict_codes = (
+        (entity_resolution.VersionConflict, "resolution_version_conflict"),
+        (entity_resolution.CandidateVersionConflict, "candidate_version_conflict"),
+        (entity_resolution.GenerationConflict, "project_generation_conflict"),
+        (entity_resolution.ScanLocked, "resolution_scan_locked"),
+        (entity_resolution.ScanCASConflict, "resolution_scan_conflict"),
+        (entity_resolution.AliasConflict, "alias_ownership_conflict"),
+        (entity_resolution.SoftBlockerRequiresOverride, "blocker_override_required"),
+        (entity_resolution.HardConstraintViolation, "hard_constraint_violation"),
+        (entity_resolution.DecisionStateConflict, "decision_state_conflict"),
+        (entity_resolution.TextRevisionConflict, "text_revision_conflict"),
+    )
+    for error_type, code in conflict_codes:
+        if isinstance(error, error_type):
+            detail = {
+                "status": "error",
+                "error": code,
+                "message": str(error),
+                "actual_version": actual_version,
+            }
+            if isinstance(error, entity_resolution.AliasConflict):
+                detail["map_only_allowed"] = True
+            return HTTPException(status_code=409, detail=detail)
+    if isinstance(error, entity_resolution.AuthoritativeTextMismatch):
+        return HTTPException(status_code=409, detail={
+            "status": "error",
+            "error": "authoritative_text_required",
+            "message": str(error),
+            "actual_version": actual_version,
+        })
+    if isinstance(error, ValueError):
+        return HTTPException(status_code=422, detail={
+            "status": "error",
+            "error": "invalid_resolution_request",
+            "message": str(error),
+        })
+    return HTTPException(status_code=500, detail={
+        "status": "error",
+        "error": "entity_resolution_internal_error",
+        "message": f"{type(error).__name__}: {str(error)[:500]}",
+    })
+
+
+@app.get("/api/projects/{pid}/entity-resolutions")
+def list_entity_resolutions(pid: str, status: str = "pending"):
     conn = get_db()
     try:
-        duplicates = _grouped_duplicate_labels(conn, pid)
-
-        merged_count = 0
-        for dup in duplicates:
-            ids = dup['ids'].split(',')
-            keep_id = ids[0]
-            remove_ids = ids[1:]
-
-            for old_id in remove_ids:
-                conn.execute("UPDATE edges SET source=? WHERE source=? AND project_id=?", (keep_id, old_id, pid))
-                conn.execute("UPDATE edges SET target=? WHERE target=? AND project_id=?", (keep_id, old_id, pid))
-                conn.execute("DELETE FROM nodes WHERE id=? AND project_id=?", (old_id, pid))
-
-            merged_count += len(remove_ids)
-
-        orphan_edges = conn.execute("""
-            SELECT e.id, e.source, e.target FROM edges e
-            WHERE e.project_id=?
-            AND (
-                NOT EXISTS (SELECT 1 FROM nodes WHERE id=e.source AND project_id=e.project_id)
-                OR NOT EXISTS (SELECT 1 FROM nodes WHERE id=e.target AND project_id=e.project_id)
+        _require_resolution_project(conn, pid)
+        requested_status = None if status in {"", "all"} else status
+        try:
+            result = entity_resolution.list_resolutions(
+                conn, pid, status=requested_status
             )
-        """, (pid,)).fetchall()
-
-        orphan_count = len(orphan_edges)
-        for edge in orphan_edges:
-            print(f"删除孤立边: {edge['id']}, source={edge['source']}, target={edge['target']}")
-            conn.execute("DELETE FROM edges WHERE id=?", (edge['id'],))
-
-        merged_edges = 0
-        seen_pairs = {}
-        rows = conn.execute(
-            "SELECT rowid, id, source, target, label FROM edges WHERE project_id=? ORDER BY rowid",
-            (pid,)
-        ).fetchall()
-        for r in rows:
-            key = tuple(sorted((r['source'], r['target'])))
-            if key not in seen_pairs:
-                seen_pairs[key] = {"id": r['id'],
-                                   "labels": [x.strip() for x in (r['label'] or '').split(' → ') if x.strip()]}
-                continue
-            keep = seen_pairs[key]
-            for lbl in [x.strip() for x in (r['label'] or '').split(' → ') if x.strip()]:
-                if lbl not in keep["labels"]:
-                    keep["labels"].append(lbl)
-            conn.execute("UPDATE edges SET label=? WHERE id=?", (' → '.join(keep["labels"]), keep["id"]))
-            conn.execute("DELETE FROM edges WHERE id=?", (r['id'],))
-            merged_edges += 1
-
-        conn.commit()
+        except Exception as error:
+            raise _resolution_service_http_error(conn, pid, error)
     finally:
         conn.close()
-
+    for item in result["items"]:
+        item.setdefault("expectedVersion", result["version"])
     return {
         "status": "success",
-        "merged_nodes": merged_count,
-        "merged_edges": merged_edges,
-        "removed_edges": orphan_count
+        "projectId": pid,
+        **result,
+        "resolutionSummary": result["summary"],
+    }
+
+
+@app.post("/api/projects/{pid}/entity-resolutions/scan")
+def scan_entity_resolutions(pid: str):
+    conn = get_db()
+    try:
+        _require_resolution_project(conn, pid)
+    finally:
+        conn.close()
+    try:
+        scan = entity_resolution.scan_project(get_db, pid)
+    except Exception as error:
+        error_conn = get_db()
+        try:
+            raise _resolution_service_http_error(error_conn, pid, error)
+        finally:
+            error_conn.close()
+    return {"status": "success", "projectId": pid, "scan": scan}
+
+
+@app.patch("/api/projects/{pid}/entity-resolutions/{resolution_id}")
+def decide_entity_resolution(
+    pid: str,
+    resolution_id: str,
+    body: EntityResolutionDecisionIn,
+):
+    conn = get_db()
+    try:
+        _require_resolution_project(conn, pid)
+        try:
+            if body.action == "split_provisional":
+                result = entity_resolution.deactivate_provisional_memberships(
+                    conn,
+                    pid,
+                    resolution_id,
+                    body.source_node_ids,
+                    expected_version=body.expected_version,
+                    reason=body.reason,
+                    actor="user",
+                )
+                resolution = {
+                    "id": resolution_id,
+                    "status": "split",
+                    "sourceNodeIds": result["source_node_ids"],
+                }
+            else:
+                candidate = conn.execute(
+                    """SELECT * FROM entity_resolution_candidates
+                       WHERE project_id=? AND id=?""",
+                    (pid, resolution_id),
+                ).fetchone()
+                if candidate is None:
+                    raise KeyError(resolution_id)
+                candidate = dict(candidate)
+                if body.action == "accept":
+                    if not body.map_occurrence:
+                        raise ValueError("accept requires map_occurrence=true")
+                    pair = {
+                        candidate["source_node_id"],
+                        candidate["target_node_id"],
+                    }
+                    if body.canonical_node_id and body.canonical_node_id not in pair:
+                        raise ValueError(
+                            "canonical_node_id must reference one candidate node"
+                        )
+                result = entity_resolution.decide_candidate(
+                    conn,
+                    pid,
+                    resolution_id,
+                    action=body.action,
+                    expected_version=body.expected_version,
+                    expected_candidate_version=int(candidate["version"]),
+                    register_alias=body.register_alias,
+                    alias_kind=body.alias_kind,
+                    override_blockers=body.override_blockers,
+                    create_cannot_link=body.action == "reject",
+                    canonical_node_id=body.canonical_node_id,
+                    reason=body.reason,
+                    actor="user",
+                )
+                resolution = result["candidate"]
+        except Exception as error:
+            raise _resolution_service_http_error(conn, pid, error)
+    finally:
+        conn.close()
+    return {
+        "status": "success",
+        "projectId": pid,
+        "resolution": resolution,
+        **result,
+    }
+
+
+def _find_resolution_event(conn, pid: str, resolution_id: str) -> str:
+    exact = conn.execute(
+        """SELECT id FROM entity_resolution_events
+           WHERE project_id=? AND id=? AND active=1""",
+        (pid, resolution_id),
+    ).fetchone()
+    if exact is not None:
+        return exact["id"]
+    candidate = conn.execute(
+        """SELECT id FROM entity_resolution_events
+           WHERE project_id=? AND candidate_id=? AND active=1
+           ORDER BY created_at DESC,id DESC LIMIT 1""",
+        (pid, resolution_id),
+    ).fetchone()
+    if candidate is not None:
+        return candidate["id"]
+    rows = conn.execute(
+        """SELECT id,before_json FROM entity_resolution_events
+           WHERE project_id=? AND action='provisional_split' AND active=1
+           ORDER BY created_at DESC,id DESC""",
+        (pid,),
+    ).fetchall()
+    for row in rows:
+        before = json.loads(row["before_json"] or "{}")
+        if before.get("provisional_name_id") == resolution_id:
+            return row["id"]
+    raise KeyError(resolution_id)
+
+
+@app.post("/api/projects/{pid}/entity-resolutions/{resolution_id}/undo")
+def undo_entity_resolution(
+    pid: str,
+    resolution_id: str,
+    body: EntityResolutionUndoIn,
+):
+    conn = get_db()
+    try:
+        _require_resolution_project(conn, pid)
+        try:
+            event_id = _find_resolution_event(conn, pid, resolution_id)
+            result = entity_resolution.undo_resolution(
+                conn,
+                pid,
+                event_id,
+                expected_version=body.expected_version,
+                reason=body.reason,
+                actor="user",
+            )
+        except Exception as error:
+            raise _resolution_service_http_error(conn, pid, error)
+    finally:
+        conn.close()
+    resolution = result.get("candidate") or {
+        "id": resolution_id,
+        "status": "restored",
+    }
+    return {
+        "status": "success",
+        "projectId": pid,
+        "resolution": resolution,
+        **result,
+    }
+
+
+@app.post("/api/projects/{pid}/cleanup")
+def cleanup_duplicates(pid: str):
+    """Compatibility endpoint: scan for candidates without mutating raw facts."""
+    conn = get_db()
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM projects WHERE id=?", (pid,)
+        ).fetchone()
+        if exists is None:
+            raise HTTPException(status_code=404, detail={
+                "status": "error", "error": "project_not_found",
+                "message": f"project {pid!r} not found",
+            })
+    finally:
+        conn.close()
+    try:
+        scan = entity_resolution.scan_project(get_db, pid)
+    except entity_resolution.AuthoritativeTextMismatch:
+        scan = {"status": "skipped", "reason": "project_text_not_found"}
+    return {
+        "status": "success",
+        "merged_nodes": 0,
+        "merged_edges": 0,
+        "removed_edges": 0,
+        "raw_nodes_deleted": 0,
+        "raw_edges_deleted": 0,
+        "scan": scan,
     }
 
 
@@ -1416,26 +1900,81 @@ async def analyze(pid: str, req: AnalyzeRequest):
         # 提前校验：避免拿不到密钥还白等超时
         _lookup_llm_model(req.model_id)
 
+        inline_without_authority = False
+        try:
+            authority = _load_project_text_record(pid)
+        except HTTPException as text_error:
+            if text_error.status_code == 404 and (req.text or "").strip():
+                authority = None
+                inline_without_authority = True
+            else:
+                raise
+        expected_text_revision = int(authority["revision"]) if authority else 0
+        authoritative_text = authority["text"] if authority else ""
+        raw_chunk_text = ""
+        chunk_start = 0
+
         # v26.2：text 为空时按 chunk_index × chunk_size 从 project_text 切片，
         # 避免把整篇原文塞进单次 LLM 调用（必然爆上下文/超时）。
         # chunk_chapter 为空时由后端按 ranges 推导。粘贴小文本兼容老路径（text 非空则不切片）。
         if not (req.text or "").strip():
-            loaded = _load_project_text(pid)
             if not req.chunk_size or req.chunk_size <= 0:
                 raise HTTPException(status_code=400, detail={
                     "status": "error", "error": "missing_chunk_size",
                     "message": "大文本模式必须带 chunk_size（前端用 /chunk-metas 拿）",
                 })
-            slice_start = req.chunk_index * req.chunk_size
-            slice_end = slice_start + req.chunk_size
-            chunk_text = loaded[slice_start:slice_end]
+            chunk_start = req.chunk_index * req.chunk_size
+            slice_end = chunk_start + req.chunk_size
+            raw_chunk_text = authoritative_text[chunk_start:slice_end]
             # 章节前缀（与 JS splitTextWithChapterContext 完全一致）
             if not (req.chunk_chapter or "").strip():
-                ranges = _detect_chapter_ranges(loaded)
+                ranges = _detect_chapter_ranges(authoritative_text)
                 req = req.model_copy(update={"chunk_chapter": _get_chapter_for_chunk(req.chunk_index, req.chunk_size, ranges)})
             prefix = f"[当前章节：{req.chunk_chapter}]" if req.chunk_chapter else "[当前章节：未知]"
-            sliced = f"{prefix}\n{chunk_text}" if chunk_text else prefix
+            sliced = f"{prefix}\n{raw_chunk_text}" if raw_chunk_text else prefix
             req = req.model_copy(update={"text": sliced})
+        else:
+            supplied = req.text
+            injected_prefix = re.match(
+                r"^\[当前章节：[^\]\r\n]*\]\r?\n", supplied
+            )
+            injected_body = supplied[injected_prefix.end():] if injected_prefix else None
+            if inline_without_authority:
+                raw_chunk_text = supplied
+            elif req.chunk_size and req.chunk_size > 0:
+                chunk_start = req.chunk_index * req.chunk_size
+                raw_chunk_text = authoritative_text[
+                    chunk_start:chunk_start + req.chunk_size
+                ]
+                if supplied == raw_chunk_text:
+                    pass
+                elif injected_body == raw_chunk_text:
+                    pass
+                else:
+                    raise HTTPException(status_code=409, detail={
+                        "status": "error", "error": "authoritative_text_mismatch",
+                        "message": "分析切片与当前项目原文不一致",
+                    })
+            else:
+                located = None
+                for candidate_text in (supplied, injected_body):
+                    if candidate_text is None:
+                        continue
+                    matches = [
+                        match.start()
+                        for match in re.finditer(
+                            re.escape(candidate_text), authoritative_text
+                        )
+                    ]
+                    if len(matches) == 1:
+                        located = (matches[0], candidate_text)
+                        break
+                if located is None:
+                    raise HTTPException(status_code=409, detail={
+                        "status": "error", "error": "authoritative_text_mismatch",
+                        "message": "内联文本无法唯一定位到当前项目原文",
+                    })
+                chunk_start, raw_chunk_text = located
 
         # Fix-7：整个请求（含重试）不超过 LLM_REQUEST_TIMEOUT；
         # 显式 acquire/release 配合 try/finally，超时路径也保证 semaphore 归零。
@@ -1468,104 +2007,49 @@ async def analyze(pid: str, req: AnalyzeRequest):
         })
 
     try:
-        node_id_map = {}
-        label_of = {}
-
-        # v19：兜底章节名。LLM 经常漏填 chapter 字段（MiniMax 实测），
-        # 这里用前端注入的 chunk_chapter 兜底——空字符串等价于「未标注章节」。
-        fallback_chapter = (req.chunk_chapter or '').strip()
-
-        for n in data.nodes:
-            node_id = n.id.strip()
-            label = n.label.strip()
-            sect = (n.sect or '未知').strip()
-            # v19：LLM 没填 chapter 时用 chunk_chapter 兜底
-            chapter = (n.chapter or '').strip() or fallback_chapter
-
-            existing = conn.execute(
-                "SELECT id, sect, chapter FROM nodes WHERE project_id=? AND label=?",
-                (pid, label)
-            ).fetchone()
-
-            if existing:
-                final_id = existing['id']
-                node_id_map[node_id] = final_id
-
-                if sect and sect != '未知' and (not existing['sect'] or existing['sect'] == '未知'):
-                    conn.execute(
-                        "UPDATE nodes SET sect=? WHERE id=? AND project_id=?",
-                        (sect, final_id, pid)
-                    )
-                if chapter and not existing['chapter']:
-                    conn.execute(
-                        "UPDATE nodes SET chapter=? WHERE id=? AND project_id=?",
-                        (chapter, final_id, pid)
-                    )
-            else:
-                final_id = node_id
-                node_id_map[node_id] = final_id
-                # v15-Fix-6：用命名列写入，避免 ALTER TABLE 追加列后位置错位。
-                # 旧版 `VALUES (?,?,?,?,?)` 依赖 (id,label,sect,chapter,project_id)
-                # 顺序，但实际表是 (id,label,sect,project_id,chapter)——结果把 chapter
-                # 写进了 project_id 触发 FK 失败。
-                conn.execute(
-                    "INSERT OR IGNORE INTO nodes (id, label, sect, project_id, chapter) VALUES (?,?,?,?,?)",
-                    (final_id, label, sect, pid, chapter)
+        if inline_without_authority:
+            return {
+                "status": "success",
+                "nodes": len(data.nodes),
+                "edges": len(data.edges),
+                "textRevision": None,
+                "persistence": "skipped_unanchored_inline",
+                "resolutionWarnings": [
+                    "inline text is not mapped to authoritative project_text; "
+                    "automatic identity resolution was disabled"
+                ],
+            }
+        persisted = entity_resolution.persist_analysis_result(
+            conn,
+            pid,
+            data,
+            chunk_index=req.chunk_index,
+            chunk_start=chunk_start,
+            raw_chunk_text=raw_chunk_text,
+            expected_text_revision=expected_text_revision,
+            fallback_chapter=(req.chunk_chapter or "").strip(),
+        )
+        alias_warnings = []
+        for raw_node_id in persisted["auto_eligible_raw_node_ids"]:
+            state = entity_resolution.get_resolution_state(conn, pid)
+            try:
+                entity_resolution.apply_verified_alias(
+                    conn,
+                    pid,
+                    raw_node_id,
+                    expected_version=int(state["version"]),
                 )
-            label_of[final_id] = label
-
-        for e in data.edges:
-            source = node_id_map.get(e.source.strip(), e.source.strip())
-            target = node_id_map.get(e.target.strip(), e.target.strip())
-            label = (e.label or '关联').strip()
-            # v19：LLM 没填 chapter 时用 chunk_chapter 兜底
-            edge_chapter = (e.chapter or '').strip() or fallback_chapter
-            if source == target:
-                continue
-
-            for nid in (source, target):
-                if nid not in label_of:
-                    row = conn.execute(
-                        "SELECT label FROM nodes WHERE project_id=? AND id=?", (pid, nid)
-                    ).fetchone()
-                    if row:
-                        label_of[nid] = row['label']
-
-            existing = conn.execute(
-                """SELECT id, label, chapter FROM edges
-                   WHERE project_id=? AND ((source=? AND target=?) OR (source=? AND target=?))
-                   ORDER BY rowid LIMIT 1""",
-                (pid, source, target, target, source)
-            ).fetchone()
-
-            if existing:
-                # v15：occurrence +1；首次出现的 chapter 回填。
-                updates = ["occurrence = occurrence + 1"]
-                params = []
-                if edge_chapter and not existing['chapter']:
-                    updates.append("chapter = ?")
-                    params.append(edge_chapter)
-                existing_labels = [x.strip() for x in existing['label'].split(' → ')]
-                if label not in existing_labels:
-                    new_label = existing['label'] + ' → ' + label
-                    updates.append("label = ?")
-                    params.append(new_label)
-                params.append(existing['id'])
-                conn.execute(
-                    f"UPDATE edges SET {', '.join(updates)} WHERE id=?",
-                    params
+            except Exception as alias_error:
+                alias_warnings.append(
+                    f"{type(alias_error).__name__}: {str(alias_error)[:200]}"
                 )
-            else:
-                src, tgt = _canonical_direction(source, target, label_of)
-                eid = f"edge_{secrets.token_hex(8)}"
-                # v15-Fix-6：同节点表——用命名列写，规避 ALTER TABLE 之后的位置错位。
-                conn.execute(
-                    "INSERT INTO edges (id, source, target, label, project_id, chapter, occurrence) VALUES (?,?,?,?,?,?,?)",
-                    (eid, src, tgt, label, pid, edge_chapter, 1)
-                )
-
-        conn.commit()
-        return {"status": "success", "nodes": len(data.nodes), "edges": len(data.edges)}
+        return {
+            "status": "success",
+            "nodes": len(data.nodes),
+            "edges": len(data.edges),
+            "textRevision": persisted["text_revision"],
+            "resolutionWarnings": alias_warnings,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -1581,6 +2065,664 @@ async def analyze(pid: str, req: AnalyzeRequest):
 # ==================== 导入导出 ====================
 
 
+class BackupValidationError(ValueError):
+    """备份结构或引用不安全；路由统一转为 422。"""
+
+
+_BACKUP_DYNAMIC_TABLES = (
+    "nodes",
+    "edges",
+    *BACKUP_RESOLUTION_TABLES,
+)
+_BACKUP_SCHEMA_TABLES = frozenset(
+    ("projects", "project_text", *_BACKUP_DYNAMIC_TABLES)
+)
+_BACKUP_REQUIRED_COLUMNS = {
+    "nodes": {"id", "label", "project_id"},
+    "edges": {"id", "source", "target", "label", "project_id"},
+    "entity_node_observations": {"occurrence_key", "project_id", "raw_node_id"},
+    "entity_edge_observations": {
+        "occurrence_key",
+        "project_id",
+        "raw_edge_id",
+        "source_raw_node_id",
+        "target_raw_node_id",
+    },
+    "entity_resolution_evidence": {"id", "project_id"},
+    "entity_aliases": {"id", "project_id", "canonical_node_id"},
+    "entity_canonical_mappings": {
+        "id",
+        "project_id",
+        "source_node_id",
+        "canonical_node_id",
+        "resolution_id",
+    },
+    "entity_resolution_candidates": {
+        "id",
+        "project_id",
+        "source_node_id",
+        "target_node_id",
+    },
+    "entity_resolution_events": {
+        "id",
+        "project_id",
+        "before_json",
+        "after_json",
+    },
+    "entity_resolution_state": {"project_id"},
+    "entity_resolution_scans": {"project_id", "generation"},
+    "entity_cannot_links": {
+        "id",
+        "project_id",
+        "left_node_id",
+        "right_node_id",
+    },
+    "entity_provisional_names": {"id", "project_id"},
+    "entity_provisional_memberships": {
+        "id",
+        "project_id",
+        "provisional_name_id",
+        "raw_node_id",
+    },
+    "entity_legacy_backfills": {
+        "project_id",
+        "text_revision",
+        "label_digest",
+    },
+}
+
+
+def _backup_table_columns(conn, table: str) -> tuple[str, ...]:
+    """PRAGMA 只允许访问代码内白名单，不接受请求提供的表名。"""
+    if table not in _BACKUP_SCHEMA_TABLES:
+        raise BackupValidationError(f"backup table is not allowed: {table!r}")
+    rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+    if not rows:
+        raise BackupValidationError(f"backup table is unavailable: {table!r}")
+    return tuple(str(row[1]) for row in rows)
+
+
+def _backup_project_rows(conn, table: str, project_id: str) -> list[dict]:
+    _backup_table_columns(conn, table)
+    return [
+        dict(row)
+        for row in conn.execute(
+            f'SELECT * FROM "{table}" WHERE project_id=? ORDER BY rowid',
+            (project_id,),
+        ).fetchall()
+    ]
+
+
+def _build_backup_v2_payload(conn, project: sqlite3.Row | dict) -> dict:
+    project_row = dict(project)
+    project_id = str(project_row["id"])
+    text_row = conn.execute(
+        "SELECT * FROM project_text WHERE project_id=?", (project_id,)
+    ).fetchone()
+    return {
+        "schema_version": BACKUP_SCHEMA_VERSION,
+        "project": project_row,
+        "project_text": dict(text_row) if text_row is not None else None,
+        "nodes": _backup_project_rows(conn, "nodes", project_id),
+        "edges": _backup_project_rows(conn, "edges", project_id),
+        "entity_resolution": {
+            table: _backup_project_rows(conn, table, project_id)
+            for table in BACKUP_RESOLUTION_TABLES
+        },
+    }
+
+
+def _validate_backup_sqlite_scalars(row: dict, label: str) -> None:
+    for column, cell in row.items():
+        if cell is not None and not isinstance(cell, (str, int, float, bool)):
+            raise BackupValidationError(
+                f"{label}.{column} must be a SQLite scalar"
+            )
+
+
+def _validate_backup_rows(conn, table: str, value: Any) -> list[dict]:
+    if not isinstance(value, list):
+        raise BackupValidationError(f"{table} must be an array")
+    limit = int(BACKUP_TABLE_ROW_LIMITS[table])
+    if len(value) > limit:
+        raise BackupValidationError(f"{table} exceeds the {limit} row limit")
+    allowed = set(_backup_table_columns(conn, table))
+    result = []
+    for index, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise BackupValidationError(f"{table}[{index}] must be an object")
+        unknown = set(item) - allowed
+        if unknown:
+            raise BackupValidationError(
+                f"{table}[{index}] contains unsupported columns: {sorted(unknown)!r}"
+            )
+        missing = _BACKUP_REQUIRED_COLUMNS[table] - set(item)
+        if missing:
+            raise BackupValidationError(
+                f"{table}[{index}] is missing required columns: {sorted(missing)!r}"
+            )
+        _validate_backup_sqlite_scalars(item, f"{table}[{index}]")
+        result.append(dict(item))
+    return result
+
+
+def _new_backup_row_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(16)}"
+
+
+def _backup_id_map(rows: list[dict], key: str, prefix: str, table: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for index, row in enumerate(rows):
+        old = row.get(key)
+        if not isinstance(old, str) or not old:
+            raise BackupValidationError(f"{table}[{index}].{key} must be a non-empty string")
+        if old in result:
+            raise BackupValidationError(f"{table} contains duplicate {key}: {old!r}")
+        result[old] = _new_backup_row_id(prefix)
+    return result
+
+
+def _backup_reference(
+    maps: dict[str, dict[str, str]],
+    map_name: str,
+    value: Any,
+    label: str,
+    *,
+    optional: bool = False,
+) -> Any:
+    if optional and value in (None, ""):
+        return value
+    if not isinstance(value, str) or value not in maps[map_name]:
+        raise BackupValidationError(f"{label} references a missing {map_name} row")
+    return maps[map_name][value]
+
+
+def _json_id_map_name(snapshot: dict, parent_key: str | None) -> str | None:
+    if parent_key == "candidate" or {
+        "source_node_id",
+        "target_node_id",
+        "status",
+    }.issubset(snapshot):
+        return "candidates"
+    if "provisional_name_id" in snapshot and "raw_node_id" in snapshot:
+        return "memberships"
+    if parent_key == "ownership" or "display_name_norm" in snapshot:
+        return "provisional_names"
+    if "mapping_kind" in snapshot:
+        return "mappings"
+    if "alias_norm" in snapshot:
+        return "aliases"
+    if "left_node_id" in snapshot and "right_node_id" in snapshot:
+        return "cannot_links"
+    if "assertion_mode" in snapshot and "quote_hash" in snapshot:
+        return "evidence"
+    if "action" in snapshot and "before_json" in snapshot:
+        return "events"
+    return None
+
+
+def _remap_backup_json(
+    value: Any,
+    maps: dict[str, dict[str, str]],
+    *,
+    parent_key: str | None = None,
+) -> Any:
+    """事件快照也是持久化引用图的一部分，不能留下旧 ID。"""
+    if isinstance(value, list):
+        if parent_key == "members":
+            result = []
+            for item in value:
+                if isinstance(item, str):
+                    result.append(
+                        _backup_reference(maps, "nodes", item, "event.members")
+                    )
+                elif isinstance(item, dict):
+                    result.append(
+                        _remap_backup_json(item, maps, parent_key=parent_key)
+                    )
+                else:
+                    raise BackupValidationError(
+                        "event.members entries must be node IDs or membership objects"
+                    )
+            return result
+        return [
+            _remap_backup_json(item, maps, parent_key=parent_key) for item in value
+        ]
+    if not isinstance(value, dict):
+        return value
+
+    key_maps = {
+        "project_id": "projects",
+        "source_node_id": "nodes",
+        "target_node_id": "nodes",
+        "suggested_canonical_node_id": "nodes",
+        "canonical_node_id": "nodes",
+        "raw_node_id": "nodes",
+        "left_node_id": "nodes",
+        "right_node_id": "nodes",
+        "source": "nodes",
+        "target": "nodes",
+        "raw_edge_id": "edges",
+        "evidence_id": "evidence",
+        "candidate_id": "candidates",
+        "resolution_id": "candidates",
+        "parent_resolution_id": "candidates",
+        "source_resolution_id": "candidates",
+        "provisional_name_id": "provisional_names",
+        "mapping_id": "mappings",
+        "alias_id": "aliases",
+        "undone_event_id": "events",
+        "event_id": "events",
+    }
+    optional_key_refs = {
+        "suggested_canonical_node_id",
+        "evidence_id",
+        "candidate_id",
+        "parent_resolution_id",
+        "source_resolution_id",
+        "mapping_id",
+        "alias_id",
+        "event_id",
+    }
+    result = {}
+    inferred_id_map = _json_id_map_name(value, parent_key)
+    for key, item in value.items():
+        if key in {"before_json", "after_json"} and isinstance(item, str):
+            nested = _load_backup_json(item, f"event snapshot {key}")
+            if not isinstance(nested, dict):
+                raise BackupValidationError(f"event snapshot {key} must be an object")
+            result[key] = json.dumps(
+                _remap_backup_json(nested, maps),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        elif key == "id" and inferred_id_map:
+            result[key] = _backup_reference(
+                maps, inferred_id_map, item, f"event.{parent_key or 'snapshot'}.id"
+            )
+        elif key in key_maps:
+            result[key] = _backup_reference(
+                maps,
+                key_maps[key],
+                item,
+                f"event.{key}",
+                optional=key in optional_key_refs,
+            )
+        else:
+            result[key] = _remap_backup_json(item, maps, parent_key=key)
+    return result
+
+
+def _load_backup_json(raw: Any, label: str) -> Any:
+    if not isinstance(raw, str):
+        raise BackupValidationError(f"{label} must be JSON text")
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise BackupValidationError(f"{label} contains invalid JSON") from exc
+
+
+def _validate_active_resolution_graph(rows: dict[str, list[dict]]) -> None:
+    direct: dict[str, str] = {}
+    for row in rows["entity_canonical_mappings"]:
+        if not bool(row.get("active")):
+            continue
+        source = row.get("source_node_id")
+        target = row.get("canonical_node_id")
+        if source in direct:
+            raise BackupValidationError("multiple active mappings own the same source node")
+        direct[source] = target
+    for start in direct:
+        current = start
+        visited: set[str] = set()
+        while current in direct:
+            if current in visited:
+                raise BackupValidationError("active canonical mappings contain a cycle")
+            visited.add(current)
+            current = direct[current]
+
+    aliases: dict[str, str] = {}
+    for row in rows["entity_aliases"]:
+        alias = row.get("alias")
+        alias_norm = row.get("alias_norm")
+        if not isinstance(alias, str) or not isinstance(alias_norm, str):
+            raise BackupValidationError("alias and alias_norm must be strings")
+        computed_norm = entity_resolution.normalize_alias(alias)
+        if alias_norm != computed_norm:
+            raise BackupValidationError("alias_norm does not match the normalized alias")
+        if not bool(row.get("active")):
+            continue
+        owner = row.get("canonical_node_id")
+        if alias_norm in aliases:
+            raise BackupValidationError("active aliases contain an ownership conflict")
+        aliases[alias_norm] = owner
+
+
+def _insert_backup_row(conn, table: str, row: dict) -> None:
+    allowed = set(_backup_table_columns(conn, table))
+    if not row or not set(row).issubset(allowed):
+        raise BackupValidationError(f"invalid columns for {table}")
+    columns = tuple(row)
+    quoted = ",".join(f'"{column}"' for column in columns)
+    placeholders = ",".join("?" for _ in columns)
+    conn.execute(
+        f'INSERT INTO "{table}" ({quoted}) VALUES ({placeholders})',
+        tuple(row[column] for column in columns),
+    )
+
+
+def _import_backup_v2(conn, incoming: dict) -> dict:
+    """Validate and restore one v2 payload under one reserved SQLite write lock."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        allowed_top = {
+            "encrypted",
+            "schema_version",
+            "project",
+            "project_text",
+            "nodes",
+            "edges",
+            "entity_resolution",
+        }
+        required_top = {
+            "schema_version",
+            "project",
+            "project_text",
+            "nodes",
+            "edges",
+            "entity_resolution",
+        }
+        unknown_top = set(incoming) - allowed_top
+        if unknown_top:
+            raise BackupValidationError(
+                f"backup contains unsupported top-level fields: {sorted(unknown_top)!r}"
+            )
+        missing_top = required_top - set(incoming)
+        if missing_top:
+            raise BackupValidationError(
+                f"backup is missing required fields: {sorted(missing_top)!r}"
+            )
+        project = incoming.get("project")
+        if not isinstance(project, dict):
+            raise BackupValidationError("project must be an object")
+        project_allowed = set(_backup_table_columns(conn, "projects"))
+        if set(project) - project_allowed:
+            raise BackupValidationError("project contains unsupported columns")
+        _validate_backup_sqlite_scalars(project, "project")
+        old_pid = project.get("id")
+        if not isinstance(old_pid, str) or not old_pid:
+            raise BackupValidationError("v2 project.id must be a non-empty string")
+        name = project.get("name", "导入项目")
+        description = project.get("description", "")
+        if not isinstance(name, str) or len(name) > 200:
+            raise BackupValidationError("project.name is invalid")
+        if not isinstance(description, str) or len(description) > 2000:
+            raise BackupValidationError("project.description is invalid")
+
+        resolution = incoming["entity_resolution"]
+        if not isinstance(resolution, dict):
+            raise BackupValidationError("entity_resolution must be an object")
+        unknown_tables = set(resolution) - set(BACKUP_RESOLUTION_TABLES)
+        if unknown_tables:
+            raise BackupValidationError(
+                f"entity_resolution contains unsupported tables: {sorted(unknown_tables)!r}"
+            )
+        missing_tables = set(BACKUP_RESOLUTION_TABLES) - set(resolution)
+        if missing_tables:
+            raise BackupValidationError(
+                "entity_resolution is missing required tables: "
+                f"{sorted(missing_tables)!r}"
+            )
+
+        rows: dict[str, list[dict]] = {
+            "nodes": _validate_backup_rows(conn, "nodes", incoming["nodes"]),
+            "edges": _validate_backup_rows(conn, "edges", incoming["edges"]),
+        }
+        for table in BACKUP_RESOLUTION_TABLES:
+            rows[table] = _validate_backup_rows(
+                conn, table, resolution[table]
+            )
+        for table, table_rows in rows.items():
+            for index, row in enumerate(table_rows):
+                row_pid = row.get("project_id")
+                if row_pid != old_pid:
+                    raise BackupValidationError(
+                        f"{table}[{index}].project_id does not match project.id"
+                    )
+
+        text_row = incoming["project_text"]
+        if text_row is not None:
+            if not isinstance(text_row, dict):
+                raise BackupValidationError("project_text must be an object or null")
+            text_allowed = set(_backup_table_columns(conn, "project_text"))
+            if set(text_row) - text_allowed:
+                raise BackupValidationError("project_text contains unsupported columns")
+            text_row = dict(text_row)
+            _validate_backup_sqlite_scalars(text_row, "project_text")
+            if text_row.get("project_id") != old_pid:
+                raise BackupValidationError("project_text.project_id does not match project.id")
+            text = text_row.get("text")
+            if not isinstance(text, str):
+                raise BackupValidationError("project_text.text must be a string")
+            actual_hash = entity_resolution.text_hash(text)
+            stored_hash = text_row.get("content_hash") or ""
+            if stored_hash and stored_hash != actual_hash:
+                raise BackupValidationError("project_text.content_hash does not match text")
+            text_row["content_hash"] = actual_hash
+            text_row["chars"] = len(text)
+            try:
+                text_row["revision"] = max(int(text_row.get("revision") or 1), 1)
+            except (TypeError, ValueError) as exc:
+                raise BackupValidationError("project_text.revision is invalid") from exc
+
+        id_maps: dict[str, dict[str, str]] = {
+            "projects": {old_pid: _new_project_id()},
+            "nodes": _backup_id_map(rows["nodes"], "id", "node", "nodes"),
+            "edges": _backup_id_map(rows["edges"], "id", "edge", "edges"),
+            "node_observations": _backup_id_map(
+                rows["entity_node_observations"],
+                "occurrence_key",
+                "node_obs",
+                "entity_node_observations",
+            ),
+            "edge_observations": _backup_id_map(
+                rows["entity_edge_observations"],
+                "occurrence_key",
+                "edge_obs",
+                "entity_edge_observations",
+            ),
+            "evidence": _backup_id_map(
+                rows["entity_resolution_evidence"],
+                "id",
+                "evidence",
+                "entity_resolution_evidence",
+            ),
+            "aliases": _backup_id_map(
+                rows["entity_aliases"], "id", "alias", "entity_aliases"
+            ),
+            "mappings": _backup_id_map(
+                rows["entity_canonical_mappings"],
+                "id",
+                "mapping",
+                "entity_canonical_mappings",
+            ),
+            "candidates": _backup_id_map(
+                rows["entity_resolution_candidates"],
+                "id",
+                "candidate",
+                "entity_resolution_candidates",
+            ),
+            "events": _backup_id_map(
+                rows["entity_resolution_events"],
+                "id",
+                "event",
+                "entity_resolution_events",
+            ),
+            "cannot_links": _backup_id_map(
+                rows["entity_cannot_links"], "id", "cannot", "entity_cannot_links"
+            ),
+            "provisional_names": _backup_id_map(
+                rows["entity_provisional_names"],
+                "id",
+                "provisional",
+                "entity_provisional_names",
+            ),
+            "memberships": _backup_id_map(
+                rows["entity_provisional_memberships"],
+                "id",
+                "membership",
+                "entity_provisional_memberships",
+            ),
+        }
+        new_pid = id_maps["projects"][old_pid]
+
+        _validate_active_resolution_graph(rows)
+        remapped: dict[str, list[dict]] = {table: [] for table in rows}
+        for table, table_rows in rows.items():
+            for index, original in enumerate(table_rows):
+                row = dict(original)
+                row["project_id"] = new_pid
+
+                def ref(column: str, map_name: str, *, optional: bool = False):
+                    if column in row:
+                        row[column] = _backup_reference(
+                            id_maps,
+                            map_name,
+                            row[column],
+                            f"{table}[{index}].{column}",
+                            optional=optional,
+                        )
+
+                if table == "nodes":
+                    row["id"] = id_maps["nodes"][original["id"]]
+                elif table == "edges":
+                    row["id"] = id_maps["edges"][original["id"]]
+                    ref("source", "nodes")
+                    ref("target", "nodes")
+                elif table == "entity_node_observations":
+                    row["occurrence_key"] = id_maps["node_observations"][
+                        original["occurrence_key"]
+                    ]
+                    ref("raw_node_id", "nodes")
+                elif table == "entity_edge_observations":
+                    row["occurrence_key"] = id_maps["edge_observations"][
+                        original["occurrence_key"]
+                    ]
+                    ref("raw_edge_id", "edges")
+                    ref("source_raw_node_id", "nodes")
+                    ref("target_raw_node_id", "nodes")
+                elif table == "entity_resolution_evidence":
+                    row["id"] = id_maps["evidence"][original["id"]]
+                    blockers = _load_backup_json(
+                        row.get("blockers_json", "[]"), f"{table}[{index}].blockers_json"
+                    )
+                    if not isinstance(blockers, list):
+                        raise BackupValidationError("evidence blockers_json must be an array")
+                elif table == "entity_aliases":
+                    row["id"] = id_maps["aliases"][original["id"]]
+                    ref("canonical_node_id", "nodes")
+                    ref("evidence_id", "evidence", optional=True)
+                    ref("source_resolution_id", "candidates", optional=True)
+                elif table == "entity_canonical_mappings":
+                    row["id"] = id_maps["mappings"][original["id"]]
+                    ref("source_node_id", "nodes")
+                    ref("canonical_node_id", "nodes")
+                    ref("resolution_id", "candidates")
+                    ref("parent_resolution_id", "candidates", optional=True)
+                elif table == "entity_resolution_candidates":
+                    row["id"] = id_maps["candidates"][original["id"]]
+                    ref("source_node_id", "nodes")
+                    ref("target_node_id", "nodes")
+                    ref("suggested_canonical_node_id", "nodes", optional=True)
+                    for json_column in (
+                        "evidence_json",
+                        "blockers_json",
+                        "hard_constraints_json",
+                        "reason_codes_json",
+                    ):
+                        loaded = _load_backup_json(
+                            row.get(json_column, "[]"),
+                            f"{table}[{index}].{json_column}",
+                        )
+                        if not isinstance(loaded, list):
+                            raise BackupValidationError(
+                                f"{table}.{json_column} must be an array"
+                            )
+                        if json_column == "evidence_json":
+                            loaded = _remap_backup_json(loaded, id_maps)
+                            row[json_column] = json.dumps(
+                                loaded, ensure_ascii=False, sort_keys=True
+                            )
+                elif table == "entity_resolution_events":
+                    row["id"] = id_maps["events"][original["id"]]
+                    ref("candidate_id", "candidates", optional=True)
+                    for json_column in ("before_json", "after_json"):
+                        snapshot = _load_backup_json(
+                            row.get(json_column), f"{table}[{index}].{json_column}"
+                        )
+                        if not isinstance(snapshot, dict):
+                            raise BackupValidationError(
+                                f"{table}[{index}].{json_column} must be an object"
+                            )
+                        row[json_column] = json.dumps(
+                            _remap_backup_json(snapshot, id_maps),
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                elif table == "entity_cannot_links":
+                    row["id"] = id_maps["cannot_links"][original["id"]]
+                    ref("left_node_id", "nodes")
+                    ref("right_node_id", "nodes")
+                    ref("evidence_id", "evidence", optional=True)
+                    ref("source_resolution_id", "candidates", optional=True)
+                elif table == "entity_provisional_names":
+                    row["id"] = id_maps["provisional_names"][original["id"]]
+                elif table == "entity_provisional_memberships":
+                    row["id"] = id_maps["memberships"][original["id"]]
+                    ref("provisional_name_id", "provisional_names")
+                    ref("raw_node_id", "nodes")
+                remapped[table].append(row)
+
+        project_row = dict(project)
+        project_row["id"] = new_pid
+        _insert_backup_row(conn, "projects", project_row)
+        if text_row is not None:
+            text_row["project_id"] = new_pid
+            _insert_backup_row(conn, "project_text", text_row)
+        insert_order = (
+            "nodes",
+            "edges",
+            "entity_node_observations",
+            "entity_edge_observations",
+            "entity_resolution_evidence",
+            "entity_resolution_candidates",
+            "entity_aliases",
+            "entity_canonical_mappings",
+            "entity_resolution_events",
+            "entity_resolution_state",
+            "entity_resolution_scans",
+            "entity_cannot_links",
+            "entity_provisional_names",
+            "entity_provisional_memberships",
+            "entity_legacy_backfills",
+        )
+        for table in insert_order:
+            for row in remapped[table]:
+                _insert_backup_row(conn, table, row)
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return {
+        "status": "success",
+        "project_id": new_pid,
+        "nodes": len(rows["nodes"]),
+        "edges": len(rows["edges"]),
+        "schema_version": BACKUP_SCHEMA_VERSION,
+    }
+
+
 @app.get("/api/projects/{pid}/export")
 async def export_p(pid: str, format: str = "encrypted"):
     """Fix-5：默认密文导出（{encrypted: True, data: "<fernet_blob>"}）。
@@ -1588,20 +2730,22 @@ async def export_p(pid: str, format: str = "encrypted"):
     """
     conn = get_db()
     try:
+        conn.execute("BEGIN")
         p = conn.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
         if not p:
             raise HTTPException(status_code=404, detail={"error": "project_not_found"})
-        nodes = [dict(r) for r in conn.execute("SELECT * FROM nodes WHERE project_id=?", (pid,)).fetchall()]
-        edges = [dict(r) for r in conn.execute("SELECT * FROM edges WHERE project_id=?", (pid,)).fetchall()]
+        payload = _build_backup_v2_payload(conn, p)
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
-    payload = {"project": dict(p), "nodes": nodes, "edges": edges}
-
     if format == "plaintext":
         # 显式标志：返回明文（前端新代码显式启用）
-        return {"encrypted": False, "project": payload["project"],
-                "nodes": nodes, "edges": edges}
+        return {"encrypted": False, **payload}
 
     # 默认密文
     try:
@@ -1636,6 +2780,45 @@ async def import_p(request: Request):
                 "error": "decrypt_failed",
                 "message": f"备份无法解密（可能来自其他设备）: {type(e).__name__}",
             })
+    if not isinstance(incoming, dict):
+        raise HTTPException(status_code=422, detail={
+            "error": "invalid_payload",
+            "message": "backup root must be a JSON object",
+        })
+
+    schema_version = incoming.get("schema_version")
+    if type(schema_version) is int and schema_version == BACKUP_SCHEMA_VERSION:
+        conn = get_db()
+        try:
+            try:
+                return _import_backup_v2(conn, incoming)
+            except (BackupValidationError, sqlite3.IntegrityError) as exc:
+                raise HTTPException(status_code=422, detail={
+                    "error": "invalid_backup",
+                    "message": str(exc)[:500],
+                }) from exc
+        finally:
+            conn.close()
+    if schema_version is not None and not (
+        type(schema_version) is int and schema_version == 1
+    ):
+        raise HTTPException(status_code=422, detail={
+            "error": "unsupported_backup_version",
+            "message": "schema_version must be 1 or 2",
+        })
+
+    # A v2 payload must never be interpreted through the permissive legacy
+    # model: doing so would silently discard authoritative text and all
+    # resolution history if schema_version were removed or forged as 1.
+    v2_only_fields = {"project_text", "entity_resolution"} & set(incoming)
+    if v2_only_fields:
+        raise HTTPException(status_code=422, detail={
+            "error": "invalid_payload",
+            "message": (
+                "legacy backups cannot contain v2-only fields: "
+                f"{sorted(v2_only_fields)!r}"
+            ),
+        })
 
     try:
         payload = ImportPayload.model_validate(incoming)
@@ -1648,6 +2831,7 @@ async def import_p(request: Request):
 
     conn = get_db()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         # Fix-3：导入也使用新算法生成项目 ID
         new_pid = _new_project_id()
         # v26：携带 description 落库；老文件缺字段时回落空串。
@@ -1656,55 +2840,45 @@ async def import_p(request: Request):
             (new_pid, payload.project.name, payload.project.description or ""),
         )
 
-        # Fix-4：节点入库先按 label 去重，建立 LLM id -> 库内最终 id 的映射
+        # 备份中的 id 只是源文件内引用键。导入时每个 raw node 都生成新 id；
+        # 同名观测不等于同一实体，重复导入也不会撞键。
         label_of = {}
         for n in payload.nodes:
-            label = (n.label or '').strip() or n.id
-            chapter = (n.chapter or '').strip()
-            existing = conn.execute(
-                "SELECT id FROM nodes WHERE project_id=? AND label=?",
-                (new_pid, label)
-            ).fetchone()
-            if existing:
-                final_id = existing['id']
-            else:
-                final_id = n.id
-                # v15-Fix-6：导入路径同样用命名列写，规避 ALTER TABLE 之后的位置错位
-                # ——和 analyze 路径同一份事故。
-                conn.execute(
-                    "INSERT OR IGNORE INTO nodes (id, label, sect, project_id, chapter) VALUES (?,?,?,?,?)",
-                    (final_id, n.label, n.sect or '', new_pid, chapter)
-                )
+            if n.id in label_of:
+                raise ValueError(f"duplicate backup node id: {n.id!r}")
+            final_id = f"node_{secrets.token_hex(16)}"
             label_of[n.id] = final_id
+            conn.execute(
+                "INSERT INTO nodes (id, label, sect, project_id, chapter) VALUES (?,?,?,?,?)",
+                (final_id, n.label, n.sect or '', new_pid, (n.chapter or '').strip()),
+            )
 
-        # Fix-10：导入时也调用 _canonical_direction 规范化边方向——A→B/B→A/A→B 入库后只剩 1 条
-        seen_pairs = {}
+        # 边是带方向、章节和发生次数的 raw fact，不做无向折叠。
         for e in payload.edges:
-            src_raw = e.source
-            tgt_raw = e.target
-            if src_raw == tgt_raw:
-                continue
-            src = label_of.get(src_raw, src_raw)
-            tgt = label_of.get(tgt_raw, tgt_raw)
-            if src == tgt:
-                continue
-
-            # 规范化方向：按人物名排序
-            canonical_src, canonical_tgt = _canonical_direction(src, tgt, {nid: nid for nid in (src, tgt)})
-            key = tuple(sorted((canonical_src, canonical_tgt)))
-            if key in seen_pairs:
-                continue
-            seen_pairs[key] = True
-
+            if e.source not in label_of or e.target not in label_of:
+                raise ValueError("backup edge references a missing node")
+            src = label_of[e.source]
+            tgt = label_of[e.target]
             eid = f"edge_{secrets.token_hex(8)}"
             edge_chapter = (e.chapter or '').strip()
             # v15-Fix-6：命名列写，规避 ALTER TABLE 之后的位置错位。
             conn.execute(
                 "INSERT INTO edges (id, source, target, label, project_id, chapter, occurrence) VALUES (?,?,?,?,?,?,?)",
-                (eid, canonical_src, canonical_tgt, e.label, new_pid, edge_chapter, e.occurrence or 1)
+                (eid, src, tgt, e.label, new_pid, edge_chapter, e.occurrence or 1)
             )
 
         conn.commit()
+    except (ValueError, sqlite3.IntegrityError) as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise HTTPException(status_code=422, detail={
+            "error": "invalid_backup",
+            "message": str(exc)[:500],
+        }) from exc
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
     return {"status": "success", "project_id": new_pid,

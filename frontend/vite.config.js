@@ -8,11 +8,11 @@ export default defineConfig(({ mode }) => {
     plugins: [react()],
     server: {
       host: env.VITE_HOST || '127.0.0.1',
-      port: 15173,
+      port: 15273,
       strictPort: true,
       proxy: {
         '/api': {
-          target: env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:28000'
+          target: env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:28100'
         }
       }
     }

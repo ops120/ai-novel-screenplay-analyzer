@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { API_BASE, loadConfig, saveConfig } from './config.js';
+import { API_BASE, ensurePromptSafetyContract, loadConfig, saveConfig } from './config.js';
 import * as taskManager from './taskManager.js';
 import { listTasks as apiListTasks, createTask as apiCreateTask, patchTask as apiPatchTask, deleteTask as apiDeleteTask, rowToTask as apiRowToTask } from './taskApi.js';
 import { getFailure, clearFailure } from './failureStore.js';
@@ -149,6 +149,9 @@ export const useStore = create((set, get) => {
 
   // LLM model fetch ordering guard: stale responses must not overwrite newer ones
   let llmFetchSeq = 0;
+  // Project graph refresh ordering guard: a late refresh must never overwrite a
+  // newer project selection or a more recent refresh.
+  let projectDataRefreshSeq = 0;
 
   return {
   // ==================== 基础状态====================
@@ -157,6 +160,9 @@ export const useStore = create((set, get) => {
   currentProjectId: null,
   nodes: [],
   edges: [],
+  canonicalNodeMap: {},
+  provisionalDisplayGroupMap: {},
+  resolutionSummary: { pending: 0 },
   isAnalyzing: false,
   isLoadingProject: false,
   progress: 0,
@@ -215,9 +221,10 @@ export const useStore = create((set, get) => {
   },
 
   setSystemPrompt: (prompt) => {
-    set({ systemPrompt: prompt });
+    const safePrompt = ensurePromptSafetyContract(prompt);
+    set({ systemPrompt: safePrompt });
     const cfg = loadConfig();
-    cfg.systemPrompt = prompt;
+    cfg.systemPrompt = safePrompt;
     saveConfig(cfg);
   },
 
@@ -238,6 +245,16 @@ export const useStore = create((set, get) => {
   // v26：图谱范围
   setGraphRange: (range) => set({ graphRange: range }),
   setGraphScope: (scope) => set({ graphScope: scope }),
+  setResolutionPendingCount: (projectId, count) => set((state) => {
+    if (String(state.currentProjectId) !== String(projectId)) return {};
+    const parsed = Number(count);
+    return {
+      resolutionSummary: {
+        ...(state.resolutionSummary || {}),
+        pending: Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0,
+      },
+    };
+  }),
 
   // v26：边标签行数
   setEdgeLabelLines: (lines) => {
@@ -498,10 +515,14 @@ export const useStore = create((set, get) => {
 
   selectProject: async (pid) => {
     const currentId = pid; // v24.4.6：late-response 防护
+    const requestSeq = ++projectDataRefreshSeq;
     set({
       currentProjectId: pid,
       nodes: [],
       edges: [],
+      canonicalNodeMap: {},
+      provisionalDisplayGroupMap: {},
+      resolutionSummary: { pending: 0 },
       isLoadingProject: true,
       projectError: '',
       selectedNodeId: null,
@@ -513,32 +534,95 @@ export const useStore = create((set, get) => {
 
     const startTime = Date.now();
     try {
-      const res = await fetch(`${API_BASE}/projects/${pid}/data`);
+      const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(pid)}/data`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
 
       // v24.4.6：检查是否仍是当前项目
-      if (get().currentProjectId !== currentId) return;
+      if (
+        get().currentProjectId !== currentId
+        || requestSeq !== projectDataRefreshSeq
+      ) return;
 
       const elapsed = Date.now() - startTime;
       if (elapsed < 300) await new Promise(r => setTimeout(r, 300 - elapsed));
 
+      if (
+        get().currentProjectId !== currentId
+        || requestSeq !== projectDataRefreshSeq
+      ) return;
+
       set({
         nodes: data.nodes || [],
         edges: data.edges || [],
+        canonicalNodeMap: data.canonicalNodeMap || {},
+        provisionalDisplayGroupMap: data.provisionalDisplayGroupMap || {},
+        resolutionSummary: data.resolutionSummary || { pending: 0 },
         isLoadingProject: false,
       });
 
       // 加载失败记录
       const failure = await getFailure(pid);
+      if (
+        get().currentProjectId !== currentId
+        || requestSeq !== projectDataRefreshSeq
+      ) return;
       if (failure) set({ lastFailure: failure });
       else set({ lastFailure: null });
     } catch (e) {
       console.error("获取项目数据失败", e);
-      if (get().currentProjectId === currentId) {
-        set({ nodes: [], edges: [], isLoadingProject: false, projectError: e.message });
+      if (
+        get().currentProjectId === currentId
+        && requestSeq === projectDataRefreshSeq
+      ) {
+        set({
+          nodes: [],
+          edges: [],
+          canonicalNodeMap: {},
+          provisionalDisplayGroupMap: {},
+          resolutionSummary: { pending: 0 },
+          isLoadingProject: false,
+          projectError: e.message,
+        });
       }
     }
+  },
+
+  refreshCurrentProjectData: async () => {
+    const projectId = get().currentProjectId;
+    if (!projectId) return null;
+
+    const requestSeq = ++projectDataRefreshSeq;
+    const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/data`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+
+    if (
+      requestSeq !== projectDataRefreshSeq
+      || String(get().currentProjectId) !== String(projectId)
+    ) {
+      return null;
+    }
+
+    const nodes = data.nodes || [];
+    const canonicalNodeMap = data.canonicalNodeMap || {};
+    const selectedNodeId = get().selectedNodeId;
+    const mappedSelection = selectedNodeId == null
+      ? null
+      : (canonicalNodeMap[String(selectedNodeId)] ?? selectedNodeId);
+    const selectedNode = mappedSelection == null
+      ? null
+      : nodes.find(node => String(node.id) === String(mappedSelection));
+
+    set({
+      nodes,
+      edges: data.edges || [],
+      canonicalNodeMap,
+      provisionalDisplayGroupMap: data.provisionalDisplayGroupMap || {},
+      resolutionSummary: data.resolutionSummary || { pending: 0 },
+      selectedNodeId: selectedNode?.id ?? null,
+    });
+    return data;
   },
 
   createProject: async (name) => {
@@ -572,7 +656,19 @@ export const useStore = create((set, get) => {
         // v28: 后端 FK CASCADE 处理\uff1b剩下 task 记录被删除
         await get().fetchProjects();
         if (get().currentProjectId === id) {
-          set({ currentProjectId: null, nodes: [], edges: [], isLoadingProject: false, projectError: '', lastFailure: null, tasks: [] });
+          projectDataRefreshSeq += 1;
+          set({
+            currentProjectId: null,
+            nodes: [],
+            edges: [],
+            canonicalNodeMap: {},
+            provisionalDisplayGroupMap: {},
+            resolutionSummary: { pending: 0 },
+            isLoadingProject: false,
+            projectError: '',
+            lastFailure: null,
+            tasks: [],
+          });
         }
       }
     } catch (e) {

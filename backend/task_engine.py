@@ -320,6 +320,18 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
     fail_box = [0]
     failed_indexes: list = []
     persist_helper = _persist_result_helper()
+    revision_conn = main.get_db()
+    try:
+        revision_row = revision_conn.execute(
+            "SELECT revision FROM project_text WHERE project_id=?", (pid,)
+        ).fetchone()
+    finally:
+        revision_conn.close()
+    if revision_row is None:
+        update_task_status(task_id, "failed", finished_at=now_iso())
+        RUNNERS.pop(task_id, None)
+        return
+    expected_text_revision = int(revision_row["revision"])
 
     # Shared work queue: deque + lock (simpler & safer than asyncio.Queue
     # when the consumer is mid-await).
@@ -370,7 +382,15 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                         )
                         if result["ok"]:
                             try:
-                                persist_helper(pid, result["response"], chapter)
+                                persist_helper(
+                                    pid,
+                                    result["response"],
+                                    chapter,
+                                    chunk_index=idx,
+                                    chunk_start=idx * chunk_size,
+                                    raw_chunk_text=chunk_text,
+                                    expected_text_revision=expected_text_revision,
+                                )
                                 success_box[0] += 1
                             except Exception as e:
                                 failed_indexes.append(idx)
@@ -477,10 +497,20 @@ async def _process_chunk(AnalyzeRequestCls, _analyze_with_llm,
 
 
 def _persist_result_helper():
-    """Closure that writes nodes/edges into the DB."""
+    """Use the same immutable occurrence writer as the HTTP analyze route."""
     import main
+    import entity_resolution
 
-    def _persist(pid, data, fallback_chapter):
+    def _persist(
+        pid,
+        data,
+        fallback_chapter,
+        *,
+        chunk_index,
+        chunk_start,
+        raw_chunk_text,
+        expected_text_revision,
+    ):
         if data is None:
             return
         nodes = getattr(data, "nodes", None) or []
@@ -489,82 +519,32 @@ def _persist_result_helper():
             return
         conn = main.get_db()
         try:
-            node_id_map = {}
-            label_of = {}
-            for n in nodes:
-                node_id = n.id.strip()
-                label = n.label.strip()
-                sect = (n.sect or "unknown").strip()
-                chapter = (n.chapter or "").strip() or fallback_chapter
-                existing = conn.execute(
-                    "SELECT id, sect, chapter FROM nodes WHERE project_id=? AND label=?",
-                    (pid, label),
-                ).fetchone()
-                if existing:
-                    final_id = existing["id"]
-                    node_id_map[node_id] = final_id
-                    if sect and sect != "unknown" and (not existing["sect"] or existing["sect"] == "unknown"):
-                        conn.execute(
-                            "UPDATE nodes SET sect=? WHERE id=? AND project_id=?",
-                            (sect, final_id, pid),
-                        )
-                    if chapter and not existing["chapter"]:
-                        conn.execute(
-                            "UPDATE nodes SET chapter=? WHERE id=? AND project_id=?",
-                            (chapter, final_id, pid),
-                        )
-                else:
-                    final_id = node_id
-                    node_id_map[node_id] = final_id
-                    conn.execute(
-                        "INSERT OR IGNORE INTO nodes (id, label, sect, project_id, chapter) VALUES (?,?,?,?,?)",
-                        (final_id, label, sect, pid, chapter),
+            persisted = entity_resolution.persist_analysis_result(
+                conn,
+                pid,
+                data,
+                chunk_index=chunk_index,
+                chunk_start=chunk_start,
+                raw_chunk_text=raw_chunk_text,
+                expected_text_revision=expected_text_revision,
+                fallback_chapter=fallback_chapter,
+            )
+            for raw_node_id in persisted["auto_eligible_raw_node_ids"]:
+                state = entity_resolution.get_resolution_state(conn, pid)
+                try:
+                    entity_resolution.apply_verified_alias(
+                        conn,
+                        pid,
+                        raw_node_id,
+                        expected_version=int(state["version"]),
                     )
-                label_of[final_id] = label
-            for e in edges:
-                source = node_id_map.get(e.source.strip(), e.source.strip())
-                target = node_id_map.get(e.target.strip(), e.target.strip())
-                label = (e.label or "related").strip()
-                edge_chapter = (e.chapter or "").strip() or fallback_chapter
-                if source == target:
-                    continue
-                for nid in (source, target):
-                    if nid not in label_of:
-                        row = conn.execute(
-                            "SELECT label FROM nodes WHERE project_id=? AND id=?", (pid, nid),
-                        ).fetchone()
-                        if row:
-                            label_of[nid] = row["label"]
-                existing = conn.execute(
-                    "SELECT id, label, chapter FROM edges "
-                    "WHERE project_id=? AND ((source=? AND target=?) OR (source=? AND target=?)) "
-                    "ORDER BY rowid LIMIT 1",
-                    (pid, source, target, target, source),
-                ).fetchone()
-                if existing:
-                    updates = ["occurrence = occurrence + 1"]
-                    params = []
-                    if edge_chapter and not existing["chapter"]:
-                        updates.append("chapter = ?")
-                        params.append(edge_chapter)
-                    existing_labels = [x.strip() for x in existing["label"].split(" -> ")]
-                    if label not in existing_labels:
-                        new_label = existing["label"] + " -> " + label
-                        updates.append("label = ?")
-                        params.append(new_label)
-                    params.append(existing["id"])
-                    conn.execute(
-                        f"UPDATE edges SET {', '.join(updates)} WHERE id=?",
-                        params,
+                except Exception as alias_error:
+                    print(
+                        f"warn: verified alias application skipped for {raw_node_id}: "
+                        f"{type(alias_error).__name__}: {str(alias_error)[:200]}",
+                        flush=True,
                     )
-                else:
-                    src, tgt = main._canonical_direction(source, target, label_of)
-                    eid = f"edge_{secrets.token_hex(8)}"
-                    conn.execute(
-                        "INSERT INTO edges (id, source, target, label, project_id, chapter, occurrence) VALUES (?,?,?,?,?,?,?)",
-                        (eid, src, tgt, label, pid, edge_chapter, 1),
-                    )
-            conn.commit()
+            return persisted
         finally:
             conn.close()
 

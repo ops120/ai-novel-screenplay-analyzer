@@ -67,6 +67,22 @@ test('detectChapterRanges：只识别章节标（无标题）', () => {
 
 // ==================== v19：getChapterForChunk ====================
 
+test('detectChapterRanges????????/??/??/????????????', () => {
+  const text = '\u6709\u6b21\u5e8f\u7684\u5185\u5bb9\n\u987a\u5e8f\u672c\u5e94\u8be5\u662f\u6b63\u6587\n\u5e02\u573a\u5e8f\u5e8f\u7a33\u5b9a\n\u62c9\u5f00\u5e8f\u5e55\u7684\u65f6\u523b\n';
+  const ranges = detectChapterRanges(text);
+  assert.deepEqual(ranges, []);
+});
+
+test('detectChapterRanges????????????????????', () => {
+  const text = '\u5e8f\n\u8fd9\u662f\u5e8f\u8a00\u3002\n\u6954\u5b50\n\u8fd9\u662f\u6954\u5b50\u3002\n  \u5f15\u5b50 \u5929\u5730\n\u5185\u5bb9\n\u7b2c\u4e00\u7ae0 \u6b63\u6587\n\u7ee7\u7eed';
+  const ranges = detectChapterRanges(text);
+  assert.equal(ranges.length, 4);
+  assert.equal(ranges[0].chapter, '\u5e8f');
+  assert.equal(ranges[1].chapter, '\u6954\u5b50');
+  assert.equal(ranges[2].chapter, '\u5f15\u5b50 \u5929\u5730');
+  assert.equal(ranges[3].chapter, '\u7b2c\u4e00\u7ae0 \u6b63\u6587');
+});
+
 test('getChapterForChunk：根据 chunkIndex 反查章节', () => {
   const text = '第一章 山边小村\n韩立是村里的小孩子。\n第二章 青牛镇\n韩立跟三叔到了青牛镇。\n第三章 七玄门\n韩立加入了七玄门。';
   // chunkSize=20 时：第一片(0-20)含「第一章 山边小村」全标题在 0-11，所以是「第一章」

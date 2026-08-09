@@ -13,6 +13,7 @@ import { loadConfig, saveConfig } from './config.js';
 import TaskPanel, { useTaskCounts } from './TaskPanel.jsx';
 import CharacterInspector from './CharacterInspector.jsx';
 import RelationshipTimeline from './RelationshipTimeline.jsx';
+import EntityResolutionReviewDrawer from './EntityResolutionReviewDrawer.jsx';
 import { decodeFileText, isSmallPasteText } from './encodingDetect.js';
 import {
   buildCharacterProfile, buildRelationshipTracks, getChapters,
@@ -21,7 +22,7 @@ import {
 } from './narrativeModel.js';
 import { buildNarrativeCover } from './narrativeCover.js';
 import { detectChapterRanges } from './chapterSplitter.js';
-import { filterChapters } from './chapterSearch.js';
+import { filterChapters, sortChapters, filterChapterTitles, chapterSortNumber } from './chapterSearch.js';
 import { buildTaskGuide } from './taskGuide.js';
 import { listProgress } from './progressStore.js';
 
@@ -156,6 +157,7 @@ export default function App() {
   const [showTimelineDrawer, setShowTimelineDrawer] = useState(false);
   const [showProjectDrawer, setShowProjectDrawer] = useState(false);
   const [showTaskDrawer, setShowTaskDrawer] = useState(false);
+  const [showEntityResolutionDrawer, setShowEntityResolutionDrawer] = useState(false);
   const [showThresholdPopover, setShowThresholdPopover] = useState(false);
   const [isFocusMode, setIsFocusMode] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -224,6 +226,23 @@ export default function App() {
     return () => document.removeEventListener('mousedown', handler);
   }, [showThresholdPopover]);
 
+  useEffect(() => {
+    if (
+      showProjectDrawer
+      || showTimelineDrawer
+      || showTaskDrawer
+      || showLLMManager
+      || showConfig
+      || showAbout
+    ) {
+      setShowEntityResolutionDrawer(false);
+    }
+  }, [showProjectDrawer, showTimelineDrawer, showTaskDrawer, showLLMManager, showConfig, showAbout]);
+
+  useEffect(() => {
+    if (!s.currentProjectId) setShowEntityResolutionDrawer(false);
+  }, [s.currentProjectId]);
+
   // ESC 关闭抽屉类弹层 / 退出 focus 模式
   useEffect(() => {
     const handler = (e) => {
@@ -235,10 +254,11 @@ export default function App() {
       if (showProjectDrawer) setShowProjectDrawer(false);
       if (showTimelineDrawer) setShowTimelineDrawer(false);
       if (showTaskDrawer) setShowTaskDrawer(false);
+      if (showEntityResolutionDrawer) setShowEntityResolutionDrawer(false);
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [showConfig, showAbout, showLLMManager, showProjectDrawer, showTimelineDrawer, showTaskDrawer, isFocusMode]);
+  }, [showConfig, showAbout, showLLMManager, showProjectDrawer, showTimelineDrawer, showTaskDrawer, showEntityResolutionDrawer, isFocusMode]);
 
   // focus 模式：首次进入时延迟显示提示气泡，6 秒后自动淡出
   useEffect(() => {
@@ -293,7 +313,20 @@ export default function App() {
   const graphChapterOptions = useMemo(
     () => {
       const fromEdges = getChapters(s.edges, []);
-      return fromEdges.length > 0 ? fromEdges : chapterOptions;
+      // v26.6：选择器优先用文本章节范围，按章节号去重（保留每个编号首次出现，
+      // 剔除「第N章 延迟更新！」这类作者备注），再过滤正文片段等非章节脏值，
+      // 最后按章节号（支持中文数字）升序排序。文本未加载时回退到边章节，picker 始终可用。
+      const source = chapterOptions.length > 0 ? chapterOptions : fromEdges;
+      const seen = new Set();
+      const deduped = [];
+      for (const ch of source) {
+        const num = chapterSortNumber(ch);
+        const key = num > 0 ? `n:${num}` : ch;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        deduped.push(ch);
+      }
+      return sortChapters(filterChapterTitles(deduped));
     },
     [s.edges, chapterOptions]
   );
@@ -434,6 +467,22 @@ export default function App() {
   );
 
   // ==================== 回调（逻辑严禁改动）====================
+  const handleResolutionPendingCountChange = useCallback((count) => {
+    const projectId = s.currentProjectId;
+    if (projectId) s.setResolutionPendingCount(projectId, count);
+  }, [s.currentProjectId, s.setResolutionPendingCount]);
+
+  const handleResolutionGraphMutation = useCallback(() => {
+    const projectId = s.currentProjectId;
+    if (
+      !projectId
+      || String(useStore.getState().currentProjectId) !== String(projectId)
+    ) {
+      return Promise.resolve(null);
+    }
+    return s.refreshCurrentProjectData();
+  }, [s.currentProjectId, s.refreshCurrentProjectData]);
+
   const showToast = useCallback((msg) => {
     setToast(msg);
     setTimeout(() => setToast(null), 3000);
@@ -679,6 +728,30 @@ export default function App() {
           title="运行分析"
         >
           {s.isAnalyzing ? `运行中 ${s.progress}%` : '运行分析'}
+        </button>
+
+        <button
+          className="nl-topbar-task-btn"
+          onClick={() => {
+            if (isFocusMode) exitFocus();
+            setShowProjectDrawer(false);
+            setShowTimelineDrawer(false);
+            setShowTaskDrawer(false);
+            setShowLLMManager(false);
+            setShowConfig(false);
+            setShowAbout(false);
+            setShowChapterPicker(false);
+            setShowEntityResolutionDrawer(true);
+          }}
+          disabled={!s.currentProjectId}
+          aria-haspopup="dialog"
+          aria-expanded={showEntityResolutionDrawer}
+          title={s.currentProjectId ? '复核疑似同一人物' : '请先选择项目'}
+        >
+          <span>疑似人物</span>
+          {Number(s.resolutionSummary?.pending || 0) > 0 && (
+            <span className="nl-topbar-task-badge">{Number(s.resolutionSummary?.pending || 0)}</span>
+          )}
         </button>
 
         <button
@@ -1309,6 +1382,15 @@ export default function App() {
       )}
 
       {/* ---- 弹层：任务（左抽屉）/ LLM 管理（右抽屉）/ 配置（右抽屉） ---- */}
+      {showEntityResolutionDrawer && s.currentProjectId && (
+        <EntityResolutionReviewDrawer
+          key={s.currentProjectId}
+          projectId={s.currentProjectId}
+          onClose={() => setShowEntityResolutionDrawer(false)}
+          onPendingCountChange={handleResolutionPendingCountChange}
+          onGraphMutation={handleResolutionGraphMutation}
+        />
+      )}
       {showTaskDrawer && (
         <div className="nl-left-drawer-overlay" onClick={() => setShowTaskDrawer(false)}>
           <aside
