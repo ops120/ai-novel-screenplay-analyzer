@@ -320,6 +320,18 @@ def init_db():
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
 
+        # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
+        conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            alias_label TEXT NOT NULL,
+            main_label TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            UNIQUE (project_id, alias_label)
+        )''')
+
+
         # ---------- v9.1-Fix-2：启动自检（PRAGMA 实际值，不是「我们设过了」） ----------
         journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
         if str(journal).lower() != "wal":
@@ -424,7 +436,14 @@ def _reject_proto_keyword(v: str) -> str:
     return v
 
 
+class AliasIn(BaseModel):
+    alias_label: str = Field("", max_length=100)
+    main_label: str = Field("", max_length=100)
+
+
 class AnalyzeNode(BaseModel):
+
+
     """Fix-4：主入口 AnalyzeNode 同样收紧 pattern——v5 验证指出导入端收紧但主端漏了。
     v8-Fix-3：叠加 _reject_proto_keyword 黑名单。
     v15：新增可选 chapter 字段，承载「第一章」「序」之类的小说章节标注。
@@ -1005,6 +1024,8 @@ def get_data(pid: str):
     try:
         nodes = [dict(r) for r in conn.execute("SELECT * FROM nodes WHERE project_id=?", (pid,)).fetchall()]
         edges = [dict(r) for r in conn.execute("SELECT * FROM edges WHERE project_id=?", (pid,)).fetchall()]
+        alias_rows = [dict(r) for r in conn.execute(
+            "SELECT id, alias_label, main_label FROM node_aliases WHERE project_id=?", (pid,)).fetchall()]
     finally:
         conn.close()
 
@@ -1022,7 +1043,9 @@ def get_data(pid: str):
     if invalid_count > 0:
         print(f"✓ 过滤了 {invalid_count} 条无效边")
 
-    return {"nodes": nodes, "edges": valid_edges}
+    # v29：异名同人视图变换（不写库，原始 nodes/edges 不变）。
+    nodes, edges = _apply_aliases(nodes, valid_edges, alias_rows)
+    return {"nodes": nodes, "edges": edges, "aliases": alias_rows}
 
 
 # ==================== v26.1 项目原文（导入只上传一次） ====================
@@ -1396,6 +1419,174 @@ def cleanup_duplicates(pid: str):
         "merged_edges": merged_edges,
         "removed_edges": orphan_count
     }
+
+# ==================== v29 异名同人合并（node_aliases） ====================
+
+
+def _alias_would_cycle(conn, pid: str, alias_label: str, main_label: str) -> bool:
+    """main_label 的解析链若经过 alias_label 即成环（拒绝创建）。"""
+    rows = conn.execute(
+        "SELECT alias_label, main_label FROM node_aliases WHERE project_id=?", (pid,)
+    ).fetchall()
+    alias_by_label = {r["alias_label"]: r["main_label"] for r in rows}
+    seen = set()
+    cur = main_label
+    while cur in alias_by_label and cur not in seen:
+        if cur == alias_label:
+            return True
+        seen.add(cur)
+        cur = alias_by_label[cur]
+    return cur == alias_label
+
+
+def _apply_aliases(nodes, edges, alias_rows):
+    """视图变换：别名节点标 alias_of；同方向同 label 冲突边合并。
+
+    - 别名节点（label 能解析到主名）标记 alias_of = 主名节点 id。
+    - 边端点归一化到主名后，同 (source, target, label) 的边合并：
+      occurrence 累加，label 追加「（别名1、别名2）」。
+    - 只属于别名节点的独占边保持原端点、原 label（弱化保留，节点仍在图上）。
+    """
+    if not alias_rows:
+        return nodes, edges
+    alias_by_label = {r["alias_label"]: r["main_label"] for r in alias_rows}
+
+    def root_of(label):
+        seen = set()
+        cur = label
+        while cur in alias_by_label and cur not in seen:
+            seen.add(cur)
+            cur = alias_by_label[cur]
+        return cur
+
+    node_by_id = {n["id"]: n for n in nodes}
+    label_first_id = {}
+    for n in nodes:
+        if n["label"] not in label_first_id:
+            label_first_id[n["label"]] = n["id"]
+
+    main_of_node = {}
+    for n in nodes:
+        root = root_of(n["label"])
+        if root != n["label"] and root in label_first_id:
+            main_of_node[n["id"]] = label_first_id[root]
+
+    nodes_out = []
+    for n in nodes:
+        out = dict(n)
+        if n["id"] in main_of_node:
+            out["alias_of"] = main_of_node[n["id"]]
+        nodes_out.append(out)
+
+    groups = {}
+    order = []
+    for e in edges:
+        source = e["source"]
+        target = e["target"]
+        aliases = []
+        if source in main_of_node:
+            aliases.append(node_by_id[source]["label"])
+            source = main_of_node[source]
+        if target in main_of_node:
+            aliases.append(node_by_id[target]["label"])
+            target = main_of_node[target]
+        key = (source, target, e["label"] or "")
+        entry = {"edge": e, "source": source, "target": target, "aliases": aliases}
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(entry)
+
+    edges_out = []
+    for key in order:
+        entries = groups[key]
+        if len(entries) == 1 and entries[0]["aliases"]:
+            # 别名独占边：保持原样（端点 / occurrence / label 都不动）。
+            edges_out.append(entries[0]["edge"])
+            continue
+        base = entries[0]
+        m = dict(base["edge"])
+        m["source"] = base["source"]
+        m["target"] = base["target"]
+        m["occurrence"] = sum(int(en["edge"].get("occurrence") or 1) for en in entries)
+        alias_labels = []
+        for en in entries:
+            for a in en["aliases"]:
+                if a not in alias_labels:
+                    alias_labels.append(a)
+        if alias_labels:
+            m["label"] = f"{m['label'] or ''}（{'、'.join(alias_labels)}）"
+        edges_out.append(m)
+    return nodes_out, edges_out
+
+
+@app.get("/api/projects/{pid}/aliases")
+def list_aliases(pid: str):
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT id, alias_label, main_label, created_at FROM node_aliases"
+            " WHERE project_id=? ORDER BY rowid",
+            (pid,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {"aliases": [dict(r) for r in rows]}
+
+
+@app.post("/api/projects/{pid}/aliases")
+def add_alias(pid: str, body: AliasIn):
+    alias_label = (body.alias_label or "").strip()
+    main_label = (body.main_label or "").strip()
+    if not alias_label or not main_label:
+        raise HTTPException(status_code=422, detail={"error": "labels_required"})
+    if alias_label == main_label:
+        raise HTTPException(status_code=422, detail={"error": "alias_equals_main"})
+    conn = get_db()
+    try:
+        if conn.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail={"error": "project_not_found"})
+        labels = {
+            r["label"]
+            for r in conn.execute("SELECT DISTINCT label FROM nodes WHERE project_id=?", (pid,)).fetchall()
+        }
+        if alias_label not in labels or main_label not in labels:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "label_not_in_graph", "alias_label": alias_label, "main_label": main_label},
+            )
+        existing = conn.execute(
+            "SELECT id FROM node_aliases WHERE project_id=? AND alias_label=?",
+            (pid, alias_label),
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(status_code=409, detail={"error": "alias_exists", "id": existing["id"]})
+        if _alias_would_cycle(conn, pid, alias_label, main_label):
+            raise HTTPException(status_code=422, detail={"error": "alias_cycle"})
+        alias_id = _new_project_id()
+        conn.execute(
+            "INSERT INTO node_aliases (id, project_id, alias_label, main_label) VALUES (?,?,?,?)",
+            (alias_id, pid, alias_label, main_label),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"id": alias_id, "alias_label": alias_label, "main_label": main_label}
+
+
+@app.delete("/api/projects/{pid}/aliases/{alias_id}")
+def delete_alias(pid: str, alias_id: str):
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            "DELETE FROM node_aliases WHERE id=? AND project_id=?", (alias_id, pid)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail={"error": "alias_not_found"})
+    return {"status": "success"}
 
 
 # ==================== 分析接口 ====================
@@ -1919,9 +2110,18 @@ class LLMModelOut(BaseModel):
 # 不再 422。客户端若塞 api_key/base_url 进 body，会被 schema 直接忽略，不会流到
 # _lookup_llm_model / _call_llm——攻击面仍封闭。
 class TestLLMRequest(BaseModel):
+    """v29：支持 inline 凭证测试——「添加新模型」时不必先保存即可验证自定义 baseurl / API Key。
+
+    - api_key + base_url + protocol + model_id 都非空 → inline 模式：直接用请求中的凭证测试，
+      此时 model_id 作为上游模型名（不是 llm_models.id）。
+    - 否则 → registered 模式：按 model_id 在 llm_models 中查找（向后兼容旧调用方）。
+    """
     model_config = ConfigDict(extra="ignore")
-    model_id: str = Field(..., min_length=1, max_length=128,
-                          description="已注册的 llm_models.id（不是上游 model name）")
+    model_id: str = Field("", max_length=128,
+                          description="inline 时为上游模型名；registered 时为 llm_models.id")
+    api_key: str = Field("", max_length=500)
+    base_url: str = Field("", max_length=500)
+    protocol: str = Field("", max_length=32)
 
 
 def _model_row_to_out(row) -> dict:
@@ -2023,12 +2223,24 @@ async def test_llm_model(req: TestLLMRequest):
     - LLM 上游错误 → 502（Bad Gateway）。
     - 超时 → 504（Gateway Timeout）。
     """
-    # Fix-1：先校验 model_id，缺失就 422，杜绝「客户端用攻击者 base_url + 后端密钥」外发
-    cfg = _lookup_llm_model(req.model_id)
-    api_key = cfg["api_key"]
-    base_url = cfg["base_url"]
-    protocol = cfg["protocol"]
-    upstream_model = cfg["model_id"]
+    inline = bool(req.api_key and req.base_url and req.protocol and req.model_id)
+    if inline:
+        api_key = req.api_key
+        base_url = req.base_url
+        protocol = req.protocol
+        upstream_model = req.model_id
+    else:
+        if not req.model_id:
+            raise HTTPException(status_code=422, detail={
+                "status": "error", "error": "missing_credentials",
+                "message": "请填写 API Key、Base URL 和 Model ID 后再测试连接",
+            })
+        # 向后兼容：registered 模式按 model_id 查表
+        cfg = _lookup_llm_model(req.model_id)
+        api_key = cfg["api_key"]
+        base_url = cfg["base_url"]
+        protocol = cfg["protocol"]
+        upstream_model = cfg["model_id"]
 
     headers = {}
     if protocol == "volcano":

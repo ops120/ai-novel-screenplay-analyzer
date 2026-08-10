@@ -2010,3 +2010,148 @@ mark {
 }
 .text-file-input-native:disabled { cursor: not-allowed; }
 
+
+
+/* 异名同人合并：别名管理面板 */
+.alias-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 2px;
+}
+.alias-panel-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: #fafafa;
+}
+.alias-panel-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.alias-select {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs, 6px);
+  font-size: 13px;
+  font-family: var(--sans);
+  background: #fff;
+  color: var(--ink);
+}
+.alias-panel-add {
+  margin-top: 4px;
+}
+.alias-panel-error {
+  font-size: 12px;
+  color: #c92a2a;
+  margin-top: 4px;
+}
+.alias-panel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.alias-panel-list-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.alias-panel-empty {
+  font-size: 12px;
+  color: #888;
+  padding: 8px 0;
+}
+.alias-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.alias-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: #fff;
+}
+.alias-row-text {
+  font-size: 13px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.nl-left-drawer-alias-body {
+  padding: 12px;
+}
+
+
+.alias-search {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs, 6px);
+  font-size: 13px;
+  font-family: var(--sans);
+  background: #fff;
+  color: var(--ink);
+}
+.alias-search:focus {
+  outline: none;
+  border-color: var(--accent, #4D6BFE);
+}
+
+
+.alias-combobox {
+  position: relative;
+}
+.alias-combobox-list {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 4px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs, 6px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  z-index: 20;
+}
+.alias-combobox-item {
+  padding: 6px 8px;
+  font-size: 13px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--ink);
+}
+.alias-combobox-item.active,
+.alias-combobox-item:hover {
+  background: #eef3fa;
+}
+.alias-combobox-empty {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  padding: 8px;
+  font-size: 12px;
+  color: #888;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs, 6px);
+  margin-top: 2px;
+  z-index: 20;
+}
+

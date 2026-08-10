@@ -470,7 +470,17 @@ export const useStore = create((set, get) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(cfg)
       });
-      return await res.json();
+      const data = await res.json();
+      if (!res.ok) {
+        // FastAPI HTTPException 把错误包在 detail 里；拆出来与成功响应同形。
+        const d = data && data.detail;
+        const message = (d && typeof d === 'object' && d.message)
+          || (typeof d === 'string' ? d : null)
+          || data.message
+          || `HTTP ${res.status}`;
+        return { status: 'error', message, errorCode: d && d.error };
+      }
+      return data;
     } catch (e) {
       return { status: 'error', message: e.message };
     }
@@ -538,6 +548,20 @@ export const useStore = create((set, get) => {
       if (get().currentProjectId === currentId) {
         set({ nodes: [], edges: [], isLoadingProject: false, projectError: e.message });
       }
+    }
+  },
+
+  refreshGraphData: async () => {
+    const pid = get().currentProjectId;
+    if (!pid) return;
+    try {
+      const res = await fetch(`${API_BASE}/projects/${pid}/data`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (get().currentProjectId !== pid) return;
+      set({ nodes: data.nodes || [], edges: data.edges || [], isLoadingProject: false });
+    } catch (e) {
+      console.error('刷新图谱失败', e);
     }
   },
 

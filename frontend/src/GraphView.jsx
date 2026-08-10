@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Graph } from '@antv/g6';
 import { useStore } from './store.js';
 import { truncateLabelForLines } from './edgeLabelTruncate.js';
+import { buildAliasLinks } from './aliasGraph.js';
 
 export default function GraphView({ nodes, edges, edgeLabelLines = 1, onSelectNode }) {
   const containerRef = useRef(null);
@@ -25,16 +26,19 @@ export default function GraphView({ nodes, edges, edgeLabelLines = 1, onSelectNo
     return {
       nodes: nodeList.map(n => {
         const saved = draggedPositionsRef.current.get(String(n.id));
+        const isAlias = Boolean(n.alias_of);
         const nodeModel = {
           id: String(n.id),
           label: n.label,
+          size: isAlias ? 40 : 60,
           style: {
-            fill: '#e6f7ff',
-            stroke: '#4D6BFE',
-            lineWidth: 2,
+            fill: isAlias ? '#f5f5f7' : '#e6f7ff',
+            stroke: isAlias ? '#bbb' : '#4D6BFE',
+            lineWidth: isAlias ? 1 : 2,
+            lineDash: isAlias ? [4, 4] : undefined,
           },
           labelCfg: {
-            style: { fill: '#1a1a1a', fontSize: 14 }
+            style: { fill: isAlias ? '#888' : '#1a1a1a', fontSize: isAlias ? 12 : 14 }
           }
         };
         if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
@@ -45,7 +49,8 @@ export default function GraphView({ nodes, edges, edgeLabelLines = 1, onSelectNo
         }
         return nodeModel;
       }),
-      edges: validEdges.map(e => {
+      edges: [
+        ...validEdges.map(e => {
         const rawLabel = e.label || '';
         const displayLabel = truncateLabelForLines(rawLabel, lines);
         const isComplex = rawLabel.includes(' → ');
@@ -82,7 +87,19 @@ export default function GraphView({ nodes, edges, edgeLabelLines = 1, onSelectNo
             }
           }
         };
-      })
+        }),
+        ...buildAliasLinks(nodeList, validEdges).map(link => ({
+          source: link.source,
+          target: link.target,
+          label: '',
+          labelTitle: '',
+          style: {
+            stroke: '#bbb',
+            lineWidth: 1,
+            lineDash: [4, 4],
+          },
+        })),
+      ]
     };
   };
 
@@ -96,7 +113,7 @@ export default function GraphView({ nodes, edges, edgeLabelLines = 1, onSelectNo
       return;
     }
 
-    const signature = `${currentProjectId || ''}|${edgeLabelLines}|${nodes.map(n => `${n.id}:${n.label || ''}`).join('|')}|${edges.map(e => `${e.source}>${e.target}:${e.label || ''}:${e.occurrence || ''}`).join('|')}`;
+    const signature = `${currentProjectId || ''}|${edgeLabelLines}|${nodes.map(n => `${n.id}:${n.label || ''}:${n.alias_of || ''}`).join('|')}|${edges.map(e => `${e.source}>${e.target}:${e.label || ''}:${e.occurrence || ''}`).join('|')}`;
     if (graphRef.current && lastGraphSignatureRef.current === signature) return;
     lastGraphSignatureRef.current = signature;
 

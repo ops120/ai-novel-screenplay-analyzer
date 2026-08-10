@@ -11,6 +11,7 @@ import LLMManager from './LLMManager';
 import { useStore } from './store.js';
 import { loadConfig, saveConfig } from './config.js';
 import TaskPanel, { useTaskCounts } from './TaskPanel.jsx';
+import AliasPanel from './AliasPanel.jsx';
 import CharacterInspector from './CharacterInspector.jsx';
 import RelationshipTimeline from './RelationshipTimeline.jsx';
 import { decodeFileText, isSmallPasteText } from './encodingDetect.js';
@@ -156,6 +157,7 @@ export default function App() {
   const [showTimelineDrawer, setShowTimelineDrawer] = useState(false);
   const [showProjectDrawer, setShowProjectDrawer] = useState(false);
   const [showTaskDrawer, setShowTaskDrawer] = useState(false);
+  const [showAliasDrawer, setShowAliasDrawer] = useState(false);
   const [showThresholdPopover, setShowThresholdPopover] = useState(false);
   const [isFocusMode, setIsFocusMode] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -235,10 +237,11 @@ export default function App() {
       if (showProjectDrawer) setShowProjectDrawer(false);
       if (showTimelineDrawer) setShowTimelineDrawer(false);
       if (showTaskDrawer) setShowTaskDrawer(false);
+      if (showAliasDrawer) setShowAliasDrawer(false);
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [showConfig, showAbout, showLLMManager, showProjectDrawer, showTimelineDrawer, showTaskDrawer, isFocusMode]);
+  }, [showConfig, showAbout, showLLMManager, showProjectDrawer, showTimelineDrawer, showTaskDrawer, showAliasDrawer, isFocusMode]);
 
   // focus 模式：首次进入时延迟显示提示气泡，6 秒后自动淡出
   useEffect(() => {
@@ -671,6 +674,20 @@ export default function App() {
           title="模型配置"
         >
           模型配置
+        </button>
+
+        <button
+          className="nl-pill"
+          onClick={() => {
+            setShowProjectDrawer(false);
+            setShowTimelineDrawer(false);
+            setShowTaskDrawer(false);
+            setShowAliasDrawer(v => !v);
+          }}
+          disabled={!s.currentProjectId}
+          title="管理异名同人映射"
+        >
+          别名管理
         </button>
 
         <button
@@ -1333,6 +1350,25 @@ export default function App() {
             </div>
             <div className="nl-left-drawer-body nl-left-drawer-task-body">
               <TaskPanel guideState={guideState} onGuide={handleGuide} />
+            </div>
+          </aside>
+        </div>
+      )}
+      {showAliasDrawer && (
+        <div className="nl-left-drawer-overlay" onClick={() => setShowAliasDrawer(false)}>
+          <aside
+            className="nl-left-drawer nl-left-drawer-alias"
+            onClick={e => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="别名管理"
+          >
+            <div className="nl-left-drawer-header">
+              <h3>🔗 别名管理</h3>
+              <button className="nl-left-drawer-close" onClick={() => setShowAliasDrawer(false)} aria-label="关闭别名管理">×</button>
+            </div>
+            <div className="nl-left-drawer-body nl-left-drawer-alias-body">
+              <AliasPanel projectId={s.currentProjectId} onChanged={() => s.refreshGraphData()} />
             </div>
           </aside>
         </div>
