@@ -54,7 +54,7 @@ test('filterChapters: 数字精确匹配优先', () => {
   assert.equal(out[0].score, 1000);
 });
 
-test('filterChapters: 数字前缀/包含匹配', () => {
+test('filterChapters: 数字只精确匹配对应章号', () => {
   const list = [
     { chapter: '第八章' },
     { chapter: '第八十章' },
@@ -62,8 +62,8 @@ test('filterChapters: 数字前缀/包含匹配', () => {
     { chapter: '第一章' },
   ];
   const out = filterChapters(list, '80');
-  assert.equal(out[0].range.chapter, '第八十章');
-  assert.ok(out.some(x => x.range.chapter === '第一百八十章'));
+  assert.deepEqual(out.map((item) => item.range.chapter), ['第八十章']);
+  assert.equal(out[0].score, 1000);
 });
 
 test('filterChapters: 文本子串匹配', () => {
@@ -103,13 +103,10 @@ test('filterChapters: 章节标题末尾数字不覆盖真正章号', () => {
     { chapter: '第一百七十章 重逢' },
   ];
   const out = filterChapters(list, '17');
-  assert.deepEqual(out.map((item) => item.range.chapter), [
-    '第十七章 厉师兄（1）',
-    '第一百七十章 重逢',
-  ]);
+  assert.deepEqual(out.map((item) => item.range.chapter), ['第十七章 厉师兄（1）']);
 });
 
-test('filterChapters: 数字搜索结果始终按章号升序', () => {
+test('filterChapters: 单个数字也只匹配对应章号', () => {
   const list = [
     { chapter: '第二十章' },
     { chapter: '第二章' },
@@ -117,12 +114,48 @@ test('filterChapters: 数字搜索结果始终按章号升序', () => {
     { chapter: '第十二章' },
   ];
   const out = filterChapters(list, '2');
-  assert.deepEqual(out.map((item) => item.range.chapter), [
-    '第二章',
-    '第十二章',
-    '第二十章',
-    '第一百零二章',
-  ]);
+  assert.deepEqual(out.map((item) => item.range.chapter), ['第二章']);
+});
+
+test('filterChapters(v28 修复)：CJK 子串匹配覆盖百/千位同前缀', () => {
+  const list = [
+    { chapter: '第七百零二章 炼婴' },
+    { chapter: '第一千七百零二章 金剑' },
+    { chapter: '第七百二十章 殿议' },
+    { chapter: '第一千七百二十章 塌陷' },
+    { chapter: '第七百章 先手' },
+    { chapter: '第一千七百章 紫电' },
+  ];
+
+  // '七百二' → 702 精确 + 720/1702/1720 子串，按章号升序
+  assert.deepEqual(
+    filterChapters(list, '七百二').map((item) => item.range.chapter),
+    [
+      '第七百零二章 炼婴',
+      '第七百二十章 殿议',
+      '第一千七百二十章 塌陷',
+    ],
+  );
+
+  // 注：'第一千七百零二章'（1702）字面是 '七百零二'，不含连续 '七百二'，不匹配。
+  // '七百二十' → 720 精确 + 1720 子串
+  assert.deepEqual(
+    filterChapters(list, '七百二十').map((item) => item.range.chapter),
+    ['第七百二十章 殿议', '第一千七百二十章 塌陷'],
+  );
+
+  // '七百' → 700 精确 + 其余 5 个全部含 '七百' 子串
+  assert.deepEqual(
+    filterChapters(list, '七百').map((item) => item.range.chapter),
+    [
+      '第七百章 先手',
+      '第七百零二章 炼婴',
+      '第七百二十章 殿议',
+      '第一千七百章 紫电',
+      '第一千七百零二章 金剑',
+      '第一千七百二十章 塌陷',
+    ],
+  );
 });
 
 test('parseChapterNumber: 支持万位中文章号并优先章节前缀', () => {
@@ -138,6 +171,7 @@ test('isChapterTitle: 含数字正文和序列正文不是章节标题', () => {
 });
 
 test('prepareChapterOptions: 过滤、按章号去重并升序排列', () => {
+
   const input = [
     '第二十章 后记（2）',
     '2024年市场情况说明',
@@ -154,4 +188,78 @@ test('prepareChapterOptions: 过滤、按章号去重并升序排列', () => {
     '第一万零一章 新纪元',
     '楔子',
   ]);
+});
+
+
+test('filterChapters(v28 全面修复)：CJK 多字符输入同时跑精确+子串', () => {
+  const list = [
+    { chapter: '第七章 修炼难' },
+    { chapter: '第十七章 厉师兄（1）' },
+    { chapter: '第二十七章 配灵药' },
+    { chapter: '第七十章 挑拨' },
+    { chapter: '第七十一章 清灵散' },
+    { chapter: '第七十七章 对策' },
+    { chapter: '第一百七十章 战利品' },
+    { chapter: '第七百章 先手' },
+    { chapter: '第七百零二章 炼婴' },
+    { chapter: '第七百二十章 殿议' },
+    { chapter: '第一千七百章 紫电' },
+    { chapter: '第一千七百零二章 金剑' },
+    { chapter: '第一千七百二十章 塌陷' },
+    { chapter: '第一章 山边小村' },
+    { chapter: '第十章 入门' },
+    { chapter: '第八十章 遇敌' },
+  ];
+  // '七'：含七的所有章节
+  let out = filterChapters(list, '七');
+  const chapters = out.map(i => i.range.chapter);
+  assert.ok(chapters.includes('第七章 修炼难'));
+  assert.ok(chapters.includes('第十七章 厉师兄（1）'));
+  assert.ok(chapters.includes('第七十章 挑拨'));
+  assert.ok(chapters.includes('第七十七章 对策'));
+  assert.ok(chapters.includes('第一百七十章 战利品'));
+  assert.ok(chapters.includes('第七百章 先手'));
+  assert.ok(chapters.includes('第七百零二章 炼婴'));
+  assert.ok(chapters.includes('第一千七百章 紫电'));
+  assert.ok(chapters.includes('第一千七百二十章 塌陷'));
+  assert.ok(!chapters.includes('第一章 山边小村'));
+  assert.ok(!chapters.includes('第十章 入门'));
+  assert.ok(!chapters.includes('第八十章 遇敌'));
+  // 第七章精确排前
+  assert.equal(out[0].range.chapter, '第七章 修炼难');
+  assert.equal(out[0].score, 1000);
+
+  // '七百'：所有含'七百'的章节
+  out = filterChapters(list, '七百');
+  const s7 = out.map(i => i.range.chapter);
+  assert.ok(s7.includes('第七百章 先手'));
+  assert.ok(s7.includes('第七百零二章 炼婴'));
+  assert.ok(s7.includes('第七百二十章 殿议'));
+  assert.ok(s7.includes('第一千七百章 紫电'));
+  assert.ok(s7.includes('第一千七百零二章 金剑'));
+  assert.ok(s7.includes('第一千七百二十章 塌陷'));
+  assert.ok(!s7.includes('第七章 修炼难'));
+  assert.ok(!s7.includes('第八十章 遇敌'));
+  // 第七百章精确排前
+  assert.equal(out[0].range.chapter, '第七百章 先手');
+
+  // '七百二'：所有含'七百二'的章节（702、720、1702、1720）
+  out = filterChapters(list, '七百二');
+  const s72 = out.map(i => i.range.chapter);
+  assert.ok(s72.includes('第七百零二章 炼婴'));
+  assert.ok(s72.includes('第七百二十章 殿议'));
+  assert.ok(s72.includes('第一千七百二十章 塌陷'));
+  assert.ok(!s72.includes('第七百章 先手'));
+  assert.ok(!s72.includes('第一千七百零二章 金剑'), '1702 字面是「七百零二」不连续' + '不匹配「七百二」');
+  assert.ok(!s72.includes('第一千七百章 紫电'));
+  assert.equal(out[0].range.chapter, '第七百零二章 炼婴');
+
+  // '70'（阿拉伯）：中文标题不含 '70'，仅 70 命中
+  out = filterChapters(list, '70');
+  const s70 = out.map(i => i.range.chapter);
+  assert.deepEqual(s70, ['第七十章 挑拨']);
+
+  // '第八十章'：完整章名，只有它本身命中
+  out = filterChapters(list, '第八十章');
+  assert.deepEqual(out.map(i => i.range.chapter), ['第八十章 遇敌']);
 });

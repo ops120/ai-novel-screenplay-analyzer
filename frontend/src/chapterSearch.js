@@ -1,6 +1,6 @@
 // v26.3：章节搜索辅助纯函数（供 ChapterRangePicker 使用）
 // parseChapterNumber：把「80 / 第80章 / 第八十章 / 八十 / １２３ / 一千零一章」解析成章节号
-// filterChapters：按数字优先 + 文本子串 + 去空白模糊匹配排序
+// filterChapters：数字章号精确匹配 + 文本子串 + 去空白模糊匹配排序
 
 const CJK_DIGITS = {
   零: 0, 〇: 0, 一: 1, 壹: 1, 二: 2, 两: 2, 贰: 2, 三: 3, 叁: 3,
@@ -89,7 +89,6 @@ export function filterChapters(list, term) {
   const lower = trimmed.toLowerCase();
   const wanted = parseChapterNumber(trimmed);
   const cleanTerm = lower.replace(/\s+/g, '');
-
   return list
     .map((range, originalIndex) => {
       const rawTitle = (range && typeof range === 'object') ? range.chapter : range;
@@ -98,15 +97,13 @@ export function filterChapters(list, term) {
       const titleNum = chapterSortNumber(title);
       let score = -1;
 
-      if (wanted > 0 && titleNum > 0) {
-        if (titleNum === wanted) score = 1000;
-        else if (String(titleNum).startsWith(String(wanted))) score = 700;
-        else if (String(titleNum).includes(String(wanted))) score = 400;
-      }
-
-      if (wanted <= 0 && score < 0 && title.toLowerCase().includes(lower)) score = 200;
-
-      if (wanted <= 0 && score < 0) {
+      // v28：CJK/数字输入永远同时跑精确章号 + 标题子串。
+      // 例：'七百' → 700/702/720/1700/1702/1720 全部展示，精确 1000 分排前。
+      // 例：'第十七章' → 只 17；'70'（阿拉伯）→ 中文标题不含 '70'，仅 70 命中。
+      if (wanted > 0 && titleNum > 0 && titleNum === wanted) score = 1000;
+      if (score < 0 && title.includes(trimmed)) score = 800;
+      if (score < 0 && title.toLowerCase().includes(lower)) score = 200;
+      if (score < 0) {
         const cleanTitle = title.replace(/\s+/g, '');
         if (cleanTitle.includes(cleanTerm)) score = 150;
       }
