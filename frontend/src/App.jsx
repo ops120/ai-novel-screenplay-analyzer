@@ -21,7 +21,7 @@ import {
 } from './narrativeModel.js';
 import { buildNarrativeCover } from './narrativeCover.js';
 import { detectChapterRanges } from './chapterSplitter.js';
-import { filterChapters } from './chapterSearch.js';
+import { filterChapters, prepareChapterOptions } from './chapterSearch.js';
 import { buildTaskGuide } from './taskGuide.js';
 import { listProgress } from './progressStore.js';
 
@@ -288,12 +288,13 @@ export default function App() {
     ? s.textChapterRanges.map(r => r.title || r.chapter || `第${r.index + 1}章`)
     : [];
 
-  // 图上的章节（从边的 chapter 字段抽取 —— v26.2 起与文本章节分离）
-  // v26.4：分析未完成时回退到文本章节（chapterSplitter 检测的），让 picker 在数据到达前可用。
+  // 章节选择器优先使用权威文本章节，确保未产生图边时仍展示完整顺序；
+  // 无文本章节时再回退到边的 chapter 字段。
   const graphChapterOptions = useMemo(
     () => {
       const fromEdges = getChapters(s.edges, []);
-      return fromEdges.length > 0 ? fromEdges : chapterOptions;
+      const source = chapterOptions.length > 0 ? chapterOptions : fromEdges;
+      return prepareChapterOptions(source);
     },
     [s.edges, chapterOptions]
   );

@@ -65,6 +65,28 @@ test('detectChapterRanges：只识别章节标（无标题）', () => {
   assert.equal(ranges[1].chapter, '第二章');
 });
 
+test('detectChapterRanges：正文中的次序、顺序、秩序和序列不算序章', () => {
+  const text = [
+    '有次序的内容',
+    '顺序本应该是正文',
+    '市场秩序保持稳定',
+    '序列处理结果如下',
+    '拉开序幕的时刻',
+  ].join('\n');
+  assert.deepEqual(detectChapterRanges(text), []);
+});
+
+test('detectChapterRanges：行首特殊章节标记保留标题', () => {
+  const text = '序\n这是序言。\n楔子\n这是楔子。\n  引子 天地\n内容\n第一章 正文\n继续';
+  const ranges = detectChapterRanges(text);
+  assert.deepEqual(ranges.map((item) => item.chapter), [
+    '序',
+    '楔子',
+    '引子 天地',
+    '第一章 正文',
+  ]);
+});
+
 // ==================== v19：getChapterForChunk ====================
 
 test('getChapterForChunk：根据 chunkIndex 反查章节', () => {

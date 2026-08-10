@@ -15,9 +15,9 @@ const ZH_NUM = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '
 const CHAPTER_PATTERNS = [
   /^[^\n]{0,30}?第([零〇一二三四五六七八九十百千]+)章[ 　　]*([^\n\r]{0,30})/,
   /^[^\n]{0,30}?第([零〇一二三四五六七八九十百千]+)回[ 　　]*([^\n\r]{0,30})/,
-  /^[^\n]{0,30}?(序章|序言)[ 　　]*([^\n\r]{0,30})?/,
-  /^[^\n]{0,30}?序[ 　　]*([^\n\r]{0,30})?/,
-  /^[^\n]{0,30}?(楔子|引子|终章)[ 　　]*([^\n\r]{0,30})?/,
+  /^[ \t　]{0,8}?(序章|序言)(?:[ \t　]+([^\n\r]{0,30}))?[ \t　]*$/,
+  /^[ \t　]{0,8}?(序)(?:[ \t　]+([^\n\r]{0,30}))?[ \t　]*$/,
+  /^[ \t　]{0,8}?(楔子|引子|终章)(?:[ \t　]+([^\n\r]{0,30}))?[ \t　]*$/,
 ];
 function normalizeNum(zh) {
   if (!zh) return zh;
@@ -35,16 +35,9 @@ function formatChapter(match) {
     const title = match[0].slice(head.index + head[0].length).trim();
     return title ? `第${num}${tag} ${title}` : `第${num}${tag}`;
   }
-  // 序/序章/序言：从去前缀后的 body 判 tag，避免「第零章 序」被误归到序分支。
-  const body = match[0].replace(/^[^\n]{0,30}?/, '');
-  if (/^序/.test(body)) {
-    const tag = body.startsWith('序章') || body.startsWith('序言') ? body.slice(0, 2) : '序';
-    const title = body.slice(tag.length).trim();
-    return title ? `${tag} ${title}` : tag;
-  }
-  // 楔子/引子/终章 等
-  const tag = body.slice(0, 2);
-  const title = (match[1] || '').trim();
+  // 特殊章节标记只允许出现在行首（可带少量缩进），分组统一为 tag + title。
+  const tag = (match[1] || '').trim();
+  const title = (match[2] || '').trim();
   return title ? `${tag} ${title}` : tag;
 }
 
