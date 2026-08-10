@@ -231,6 +231,8 @@ npm run check:api-endpoints
 .
 ├── backend/
 │   ├── main.py                 # FastAPI 后端与 SQLite 数据层
+│   ├── task_engine.py          # 后端任务引擎（后台执行、暂停/恢复、降级限流）
+│   ├── progress_repository.py  # 旧断点存储（兼容）
 │   └── *_test.py               # 后端测试
 ├── frontend/
 │   ├── src/                    # React 页面、状态与分析流程
@@ -250,6 +252,8 @@ npm run check:api-endpoints
 主要接口包括：
 
 - `/api/projects`：项目创建、查询、更新、删除、导入和导出
+- `/api/projects/{id}/tasks`：创建分析任务（analyze/continue/retry）、查询任务列表与实时进度
+- `/api/projects/{id}/tasks/{tid}`：暂停、继续、取消、调整并发（PATCH）与删除（DELETE）
 - `/api/projects/{id}/analyze`：提交文本分析任务
 - `/api/llm-models`：模型配置管理与连接测试
 - `/api/task-progress`：长任务进度保存、恢复和清理
