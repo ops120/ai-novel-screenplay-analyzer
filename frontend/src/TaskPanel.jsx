@@ -40,7 +40,7 @@ function formatRange(from, to) {
   return '';
 }
 
-function TaskRow({ task, projectName, isCurrentProject, onPause, onResume, onCancel, onRemove, onFocus, onUpdateParams }) {
+function TaskRow({ task, projectName, isCurrentProject, onPause, onResume, onCancel, onRemove, onFocus, onUpdateParams, onRetryFailed }) {
   const failedChunks = task.failedChunks || [];
   const showFailedToggle = failedChunks.length > 0;
   const detailsRef = useRef(null);
@@ -148,6 +148,9 @@ function TaskRow({ task, projectName, isCurrentProject, onPause, onResume, onCan
         {(task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') && (
           <button type="button" className="ghost-button" onClick={() => onRemove(task.id)}>删除</button>
         )}
+        {(task.failedChunks?.length > 0 && (task.status === 'running' || task.status === 'paused' || task.status === 'failed' || task.status === 'interrupted')) && (
+          <button type="button" className="ghost-button" onClick={() => { onRetryFailed(task.id); setExpanded(false); }}>续跑失败切片</button>
+        )}
         {showFailedToggle && (
           <button
             type="button"
@@ -191,6 +194,7 @@ export default function TaskPanelBody({ guideState, onGuide }) {
   const continueAnalysis = useStore((s) => s.continueAnalysis);
   const continueEngineTask = useStore((s) => s.continueEngineTask);
   const updateTaskParams = useStore((s) => s.updateTaskParams);
+  const retryTaskFailedChunks = useStore((s) => s.retryTaskFailedChunks);
 
   // v25 修复：interrupted 任务的「继续」要走真实的续跑流程（createContinueTask），
   // 而不是 resumeTaskById（后者只翻 isPaused，对没有 Promise/AbortController 的
@@ -288,6 +292,7 @@ export default function TaskPanelBody({ guideState, onGuide }) {
               onRemove={removeTaskById}
               onFocus={handleFocus}
               onUpdateParams={updateTaskParams}
+              onRetryFailed={retryTaskFailedChunks}
             />
           ))}
         </ul>

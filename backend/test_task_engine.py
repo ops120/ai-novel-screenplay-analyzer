@@ -399,6 +399,108 @@ class TaskEngineApiTest(unittest.TestCase):
             t = got.json()["tasks"][0]
             self.assertTrue(t["degraded"])
 
+    def test_runner_failed_indexes_preserve_message_and_status(self):
+        """v28: failed_indexes must surface per-chunk message + status to the UI.
+
+        Before this, the backend stored only chunk indices (`[68, 76, ...]`)
+        which made the UI fall back to "未知错误". Each failure must carry
+        {chunkIndex, message, status} so TaskPanel can show the real reason.
+        """
+        import main
+        from main import AnalyzeResponse
+
+        class Fake429(Exception):
+            status_code = 429
+
+        async def fake_analyze(req):
+            # Chunk 0 and 2 fail with 429 (rate limit); rest succeed.
+            if req.chunk_index in (0, 2):
+                raise Fake429("rate limited by upstream")
+            return AnalyzeResponse(nodes=[], edges=[])
+
+        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+            res = self.client.post(
+                f"/api/projects/{self.pid}/tasks",
+                json={
+                    "kind": "analyze",
+                    "chunk_size": 1000,
+                    "concurrency": 2,
+                    "llm_model_id": self.llm_id,
+                },
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            task_id = res.json()["taskId"]
+            self._wait_terminal(task_id, timeout_s=15)
+            got = self.client.get(f"/api/projects/{self.pid}/tasks")
+            t = got.json()["tasks"][0]
+            self.assertEqual(t["failedCount"], 2, f"expected 2 failures, got {t}")
+            failed = t["failedIndexes"]
+            self.assertEqual(len(failed), 2)
+            for entry in failed:
+                self.assertIsInstance(entry, dict,
+                    f"failed_indexes entries must be dicts, got {entry!r}")
+                self.assertIn("chunkIndex", entry)
+                self.assertIn("message", entry)
+                self.assertIn("status", entry)
+            # chunkIndex set should be {0, 2}
+            self.assertEqual({e["chunkIndex"] for e in failed}, {0, 2})
+            # 429 must surface as status, message should mention rate/limit
+            for entry in failed:
+                self.assertEqual(entry["status"], 429)
+                self.assertTrue(
+                    entry["message"],
+                    f"message must not be empty, got {entry!r}",
+                )
+
+    def test_process_chunk_plain_exception_message_not_none(self):
+        """v28.1: plain exceptions (no .detail) must not surface literal "None"."""
+        import task_engine
+
+        class _Req:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        async def boom(req):
+            raise ValueError("boom from upstream analysis")
+
+        result = _run_async(task_engine._process_chunk(
+            _Req, boom, idx=5, chunk_size=1000, chunk_text="some text",
+            chapter="", llm_model_id="m", system_prompt="p",
+            llm_request_timeout=5.0,
+        ))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status_code"], 500)
+        self.assertTrue(result["message"])
+        self.assertNotEqual(result["message"], "None")
+        self.assertIn("boom from upstream analysis", result["message"])
+
+    def test_process_chunk_detail_dict_uses_detail_message(self):
+        """v28.1: dict .detail keeps using detail.message (existing behavior)."""
+        import task_engine
+
+        class _Req:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        class WithDetail(Exception):
+            status_code = 422
+
+            def __init__(self):
+                super().__init__("fallback text")
+                self.detail = {"message": "detail says rejected"}
+
+        async def boom(req):
+            raise WithDetail()
+
+        result = _run_async(task_engine._process_chunk(
+            _Req, boom, idx=3, chunk_size=1000, chunk_text="some text",
+            chapter="", llm_model_id="m", system_prompt="p",
+            llm_request_timeout=5.0,
+        ))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status_code"], 422)
+        self.assertEqual(result["message"], "detail says rejected")
+
     def test_pause_resume(self):
         import main
         from main import AnalyzeResponse
@@ -634,6 +736,116 @@ class TaskEngineApiTest(unittest.TestCase):
             self.assertEqual(got.status_code, 404)
 
 
+    # -------- v2.7: retry reuses the same task row --------
+
+    def test_retry_failed_chunks_resets_state(self):
+        """Retry must reuse the row: reset failure state, keep cumulative
+        counters (completed/success_count/last_completed), and resubmit only
+        the failed chunks via submit_run_task(retry_indexes=...)."""
+        import json
+        import main
+        import task_engine
+
+        task_id = "task-retry-ok"
+        conn = main.get_db()
+        try:
+            conn.execute(
+                """INSERT INTO tasks (
+                    id, project_id, kind, status, chunk_size, concurrency,
+                    total_chunks, completed, success_count, failed_count,
+                    failed_indexes, last_completed, llm_model_id, error,
+                    started_at, finished_at, created_at, updated_at
+                ) VALUES (?, ?, 'analyze', 'interrupted', 1000, 2,
+                    10, 10, 8, 2, ?, 10,
+                    ?, 'boom', 't0', 't1', 't0', 't0')""",
+                (task_id, self.pid,
+                 json.dumps([
+                     {"chunkIndex": 3, "message": "boom", "status": 500},
+                     {"chunkIndex": 7, "message": "boom2", "status": 500},
+                 ]),
+                 self.llm_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with mock.patch.object(task_engine, "submit_run_task") as submit:
+            targets = task_engine.retry_failed_chunks(task_id)
+
+        self.assertEqual(targets, [3, 7])
+        submit.assert_called_once()
+        kwargs = submit.call_args.kwargs
+        self.assertEqual(kwargs["task_id"], task_id)
+        self.assertEqual(kwargs["pid"], self.pid)
+        self.assertEqual(kwargs["retry_indexes"], [3, 7])
+
+        conn = main.get_db()
+        try:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["status"], "running")
+        self.assertEqual(row["failed_indexes"], "[]")
+        self.assertEqual(row["failed_count"], 0)
+        self.assertEqual(row["error"], "")
+        self.assertIsNone(row["finished_at"])
+        # Preserved cumulative counters
+        self.assertEqual(row["completed"], 10)
+        self.assertEqual(row["success_count"], 8)
+        self.assertEqual(row["last_completed"], 10)
+
+    def test_retry_failed_chunks_running_appends_when_runner_alive(self):
+        # v2.7b: running task with alive runner - retry should append to
+        # extra_pending (NOT raise), and clear failed_indexes in DB.
+        import task_engine
+        from unittest import mock as _mock
+        runner = _mock.MagicMock()
+        runner.extra_pending = []
+        with mock.patch.object(task_engine, "RUNNERS", {**task_engine.RUNNERS, "task-x": runner}), \
+             mock.patch.object(task_engine, "fetch_task_row", return_value={
+                 "status": "running",
+                 "failed_indexes": "[{\"chunkIndex\": 3, \"message\": \"x\", \"status\": 500}, {\"chunkIndex\": 7, \"message\": \"y\", \"status\": 500}]",
+             }):
+            targets = task_engine.retry_failed_chunks("task-x")
+        self.assertEqual(targets, [3, 7])
+        self.assertEqual(runner.extra_pending, [3, 7])
+        # Status must NOT be reset to running when already running; we only
+        # cleared failed_indexes/error.
+
+    def test_retry_failed_chunks_paused_auto_resumes_and_appends(self):
+        # v2.7b: paused task with alive runner - retry must (a) clear
+        # pause_event so the worker resumes and (b) flip status to running
+        # and (c) append retry targets to extra_pending.
+        import task_engine
+        from unittest import mock as _mock
+        runner = _mock.MagicMock()
+        runner.extra_pending = []
+        with mock.patch.object(task_engine, "RUNNERS", {**task_engine.RUNNERS, "task-x": runner}), \
+             mock.patch.object(task_engine, "fetch_task_row", return_value={
+                 "status": "paused",
+                 "failed_indexes": "[{\"chunkIndex\": 5, \"message\": \"x\", \"status\": 500}]",
+             }), \
+             mock.patch.object(task_engine, "_set_event_threadsafe") as _set, \
+             mock.patch.object(task_engine, "update_task_status") as _upd:
+            targets = task_engine.retry_failed_chunks("task-x")
+        self.assertEqual(targets, [5])
+        self.assertEqual(runner.extra_pending, [5])
+        _set.assert_called_once()
+        _upd.assert_any_call("task-x", "running")
+
+    def test_retry_failed_chunks_rejects_empty_failures(self):
+        import task_engine
+        with mock.patch.object(
+            task_engine, "fetch_task_row",
+            return_value={"status": "failed", "failed_indexes": "[]"},
+        ):
+            with self.assertRaises(ValueError):
+                task_engine.retry_failed_chunks("task-x")
+
+
     # -------- helpers --------
 
     def _wait_terminal(self, task_id, timeout_s=10):
@@ -666,3 +878,90 @@ class TaskEngineApiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FinalizeStatusTest(unittest.TestCase):
+    """v2.7 root-cause fix: _finalize must not mark completed unless the task
+    is actually fully processed (completed + failed_count >= total_chunks).
+    Otherwise an unfinished task would look terminal and hide the pause/continue
+    buttons in the UI."""
+
+    def _make_runner(self, cancelled=False):
+        runner = mock.MagicMock()
+        runner.cancel_event.is_set.return_value = cancelled
+        runner.extra_pending = []
+        return runner
+
+    def _call_finalize(self, row):
+        import task_engine
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
+             mock.patch.object(task_engine, "update_task_status") as upd, \
+             mock.patch.object(task_engine, "RUNNERS", {}):
+            task_engine._finalize("task-x", self._make_runner(), 0)
+        return upd
+
+    def test_finalize_marks_completed_only_when_full(self):
+        import task_engine
+        row = {"completed": 10, "failed_count": 0, "total_chunks": 10}
+        upd = self._call_finalize(row)
+        args, kwargs = upd.call_args
+        self.assertEqual(args[0], "task-x")
+        self.assertEqual(args[1], "completed")
+        self.assertIsNotNone(kwargs.get("finished_at"))
+        self.assertNotIn("task-x", task_engine.RUNNERS)
+
+    def test_finalize_marks_interrupted_when_not_full(self):
+        import task_engine
+        # completed=5 + failed=0 < total=10 -> not done, no failures
+        row = {"completed": 5, "failed_count": 0, "total_chunks": 10}
+        upd = self._call_finalize(row)
+        args, kwargs = upd.call_args
+        self.assertEqual(args[0], "task-x")
+        self.assertEqual(args[1], "interrupted")
+        self.assertIsNotNone(kwargs.get("finished_at"))
+
+    def test_finalize_marks_failed_when_any_failure(self):
+        import task_engine
+        # failed>0 wins regardless of fullness
+        row = {"completed": 10, "failed_count": 1, "total_chunks": 10}
+        upd = self._call_finalize(row)
+        args, kwargs = upd.call_args
+        self.assertEqual(args[0], "task-x")
+        self.assertEqual(args[1], "failed")
+        self.assertIsNotNone(kwargs.get("finished_at"))
+
+    def test_finalize_cancelled_takes_priority(self):
+        import task_engine
+        runner = self._make_runner(cancelled=True)
+        row = {"completed": 5, "failed_count": 0, "total_chunks": 10}
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
+             mock.patch.object(task_engine, "update_task_status") as upd, \
+             mock.patch.object(task_engine, "RUNNERS", {}):
+            task_engine._finalize("task-x", runner, 0)
+        args, _ = upd.call_args
+        self.assertEqual(args[1], "cancelled")
+
+    def test_finalize_handles_missing_row(self):
+        import task_engine
+        # fetch_task_row returns None -> fall through to defaults (0/0/0)
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=None), \
+             mock.patch.object(task_engine, "update_task_status") as upd, \
+             mock.patch.object(task_engine, "RUNNERS", {}):
+            task_engine._finalize("task-x", self._make_runner(), 0)
+        args, _ = upd.call_args
+        # 0 + 0 < 0 (total=0) -> not full, not failed, not cancelled -> interrupted
+        self.assertEqual(args[1], "interrupted")
+
+    def test_finalize_with_extra_pending_marks_interrupted(self):
+        # v2.7b: even when is_full, leftover extra_pending means worker
+        # has not finished its job - must mark interrupted (not completed).
+        import task_engine
+        runner = self._make_runner()
+        runner.extra_pending = [3, 7]
+        row = {"completed": 10, "failed_count": 0, "total_chunks": 10}
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
+             mock.patch.object(task_engine, "update_task_status") as upd, \
+             mock.patch.object(task_engine, "RUNNERS", {}):
+            task_engine._finalize("task-x", runner, 0)
+        args, _ = upd.call_args
+        self.assertEqual(args[1], "interrupted")

@@ -108,6 +108,7 @@ class RunnerState:
     loop: Any = field(default=None)  # background asyncio loop for thread-safe ops
     active_workers: int = 0
     asyncio_task: Optional[Any] = None  # concurrent.futures.Future from bg loop
+    extra_pending: list = field(default_factory=list)  # v2.7b: retry-in-flight chunks queued by retry_failed_chunks
 
     def __post_init__(self):
         # Events must be created on the background loop.
@@ -289,7 +290,7 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                    llm_model_id, system_prompt, model_name,
                    chapter_from, chapter_to,
                    total_chunks, chunk_indexes, project_text, ranges,
-                   start_index=0, retry_remapped=None,
+                   start_index=0, retry_remapped=None, retry_indexes=None,
                    llm_request_timeout=None):
     """Drive a worker pool over chunk_indexes for the given task.
 
@@ -308,17 +309,27 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
     if not runner:
         return
 
-    if kind == "retry" and isinstance(retry_remapped, (list, tuple)):
+    if retry_indexes is not None:
+        targets = sorted(set(retry_indexes))
+    elif kind == "retry" and isinstance(retry_remapped, (list, tuple)):
         targets = list(retry_remapped)
     else:
         targets = list(chunk_indexes[start_index:])
 
     update_task_status(task_id, "running", started_at=now_iso())
 
-    completed_box = [start_index]
-    success_box = [0]
-    fail_box = [0]
-    failed_indexes: list = []
+    if retry_indexes is not None:
+        # v2.7: retry reuses the same task row - continue from the preserved
+        # counters so completed/success_count stay cumulative across attempts.
+        prior = fetch_task_row(task_id) or {}
+        completed_box = [max(int(prior.get("completed", 0) or 0) - len(targets), 0)]
+        success_box = [int(prior.get("success_count", 0) or 0)]
+        fail_box = [0]
+    else:
+        completed_box = [start_index]
+        success_box = [0]
+        fail_box = [0]
+    failed_indexes: list = []  # v28: list of {chunkIndex, message, status} dicts (was list of ints)
     persist_helper = _persist_result_helper()
 
     # Shared work queue: deque + lock (simpler & safer than asyncio.Queue
@@ -356,6 +367,8 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                     async with work_lock:
                         if work_deque:
                             idx = work_deque.popleft()
+                        elif runner.extra_pending:
+                            idx = runner.extra_pending.pop(0)
                     if idx is None:
                         return
                     try:
@@ -373,13 +386,21 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                                 persist_helper(pid, result["response"], chapter)
                                 success_box[0] += 1
                             except Exception as e:
-                                failed_indexes.append(idx)
+                                failed_indexes.append({
+                                    "chunkIndex": idx,
+                                    "message": f"persist failed: {type(e).__name__}: {str(e)[:280]}",
+                                    "status": 0,
+                                })
                                 fail_box[0] += 1
                                 print(f"warn: task {task_id} persist failed for chunk {idx}: {e}", flush=True)
                         else:
-                            failed_indexes.append(idx)
+                            failed_indexes.append({
+                                "chunkIndex": idx,
+                                "message": str(result.get("message") or "")[:300] or f"HTTP {result.get('status_code') or '?'}",
+                                "status": result.get("status_code") or 0,
+                            })
                             fail_box[0] += 1
-                            sc = result["status_code"] or 0
+                            sc = result.get("status_code") or 0
                             if sc in (429, 503):
                                 runner.rate_limit_count += 1
                                 if runner.rate_limit_count >= RATE_LIMIT_WINDOW and not runner.degraded:
@@ -388,7 +409,11 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
-                        failed_indexes.append(idx)
+                        failed_indexes.append({
+                            "chunkIndex": idx,
+                            "message": f"{type(e).__name__}: {str(e)[:280]}",
+                            "status": 0,
+                        })
                         fail_box[0] += 1
                         print(f"warn: task {task_id} chunk {idx} error: {e!r}", flush=True)
                     finally:
@@ -424,12 +449,20 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
 def _finalize(task_id, runner, failed_count):
     if runner is None:
         return
+    row = fetch_task_row(task_id) or {}
+    completed_now = int(row.get("completed") or 0)
+    failed_now = int(row.get("failed_count") or 0)
+    total = int(row.get("total_chunks") or 0)
+    is_full = total > 0 and (completed_now + failed_now >= total)
+    has_extra = bool(runner.extra_pending)
     if runner.cancel_event.is_set():
         status = "cancelled"
-    elif failed_count > 0:
+    elif failed_now > 0:
         status = "failed"
-    else:
+    elif is_full and not has_extra:
         status = "completed"
+    else:
+        status = "interrupted"
     update_task_status(task_id, status, finished_at=now_iso())
     RUNNERS.pop(task_id, None)
 
@@ -469,10 +502,16 @@ async def _process_chunk(AnalyzeRequestCls, _analyze_with_llm,
             detail = getattr(e, "detail", None)
             if isinstance(detail, dict):
                 msg = str(detail.get("message") or detail.get("error") or "")[:300]
-            else:
+            elif detail is not None:
                 msg = str(detail)[:300]
+            else:
+                msg = str(e)[:300]
         except Exception:
             msg = str(e)[:300]
+        # v28.1 兜底：message 绝不允许空串或字面 "None"，保证可分析
+        if not msg or msg == "None":
+            msg = str(e)[:300]
+        print(f"warn: chunk {idx} failed: status={code or 500} msg={msg!r} err={e!r}", flush=True)
         return {"ok": False, "response": None, "status_code": code or 500, "message": msg}
 
 
@@ -591,6 +630,97 @@ def submit_run_task(**kwargs):
     bg = get_background_loop()
     coro = run_task(**kwargs)
     return bg.submit(coro)
+
+
+def retry_failed_chunks(task_id):
+    """v2.7: retry reuses the same task row instead of INSERTing a new one.
+
+    Only allowed when the task is retryable ({failed, interrupted}) with a
+    non-empty failed_indexes. Resets the failure state on the existing row
+    (failed_indexes/failed_count/status/started_at/finished_at/error) while
+    keeping completed/success_count/last_completed, then resubmits only the
+    failed chunks via submit_run_task(retry_indexes=...).
+    Returns the sorted retry target chunk indexes.
+    """
+    import main
+    row = fetch_task_row(task_id)
+    if not row:
+        raise KeyError(task_id)
+    if row["status"] not in ("running", "paused", "failed", "interrupted"):
+        raise ValueError("task not in retryable state")
+    try:
+        failed_indexes = json.loads(row["failed_indexes"] or "[]")
+    except (TypeError, ValueError):
+        failed_indexes = []
+    if not isinstance(failed_indexes, list) or not failed_indexes:
+        raise ValueError("no failed chunks")
+    retry_targets = sorted({
+        item["chunkIndex"] for item in failed_indexes
+        if isinstance(item, dict) and "chunkIndex" in item
+    })
+    if not retry_targets:
+        raise ValueError("no failed chunks")
+
+    runner = RUNNERS.get(task_id)
+    if runner is not None:
+        # v2.7b: running/paused - append to in-flight worker queue. Do not
+        # rebuild RunnerState. Auto-resume paused tasks so retry starts
+        # processing without a second click.
+        if row["status"] == "paused":
+            _set_event_threadsafe(runner.loop, runner.pause_event)
+            update_task_status(task_id, "running")
+        runner.extra_pending.extend(retry_targets)
+        conn = main.get_db()
+        try:
+            conn.execute(
+                "UPDATE tasks SET failed_indexes='[]', failed_count=0, error='', updated_at=? WHERE id=?",
+                (now_iso(), task_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return retry_targets
+
+    # failed/interrupted (RUNNERS absent): re-submit a fresh worker pool.
+    project_text = main._project_text_or_404(row["project_id"])
+    ranges = main._detect_chapter_ranges(project_text)
+
+    conn = main.get_db()
+    try:
+        conn.execute(
+            "UPDATE tasks SET failed_indexes='[]', failed_count=0, status='running', "
+            "started_at=?, finished_at=NULL, error='', updated_at=? WHERE id=?",
+            (now_iso(), now_iso(), task_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    runner = RunnerState(
+        task_id=task_id,
+        project_id=row["project_id"],
+        concurrency=row["concurrency"],
+        effective_concurrency=row["concurrency"],
+    )
+    RUNNERS[task_id] = runner
+    runner.asyncio_task = submit_run_task(
+        task_id=task_id,
+        pid=row["project_id"],
+        kind=row["kind"],
+        chunk_size=row["chunk_size"],
+        concurrency=row["concurrency"],
+        llm_model_id=row["llm_model_id"],
+        system_prompt=row["system_prompt"] or "",
+        model_name=row["model_name"] or "",
+        chapter_from=row["chapter_from"] or "",
+        chapter_to=row["chapter_to"] or "",
+        total_chunks=row["total_chunks"],
+        chunk_indexes=list(range(row["total_chunks"])),
+        project_text=project_text,
+        ranges=ranges,
+        retry_indexes=retry_targets,
+    )
+    return retry_targets
 
 
 def pause_task(task_id):

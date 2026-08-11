@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { API_BASE, loadConfig, saveConfig } from './config.js';
 import * as taskManager from './taskManager.js';
-import { listTasks as apiListTasks, createTask as apiCreateTask, patchTask as apiPatchTask, deleteTask as apiDeleteTask, rowToTask as apiRowToTask } from './taskApi.js';
+import { listTasks as apiListTasks, createTask as apiCreateTask, patchTask as apiPatchTask, deleteTask as apiDeleteTask, retryTask as apiRetryTask, rowToTask as apiRowToTask } from './taskApi.js';
 import { getFailure, clearFailure } from './failureStore.js';
 import { listProgress, clearProgress } from './progressStore.js';
 import { readSelectedLlmId, writeSelectedLlmId, clearLegacyLlmConfig, resolveSelectedLlmId } from './llmSelection.js';
@@ -775,6 +775,25 @@ export const useStore = create((set, get) => {
       }
       console.error('retryFailedChunks failed:', e);
       alert('重试失败：' + (e?.message || e));
+    }
+  },
+
+  // v2.7：任务面板「续跑失败切片」——retry 复用同一 task 行（POST /api/tasks/{id}/retry）。
+  retryTaskFailedChunks: async (taskId) => {
+    const { tasks } = get();
+    const task = (tasks || []).find(t => t.id === taskId);
+    if (!task) return;
+    try {
+      const result = await apiRetryTask(taskId);
+      await refreshTasks(set, get);
+      get().selectProject(task.projectId);
+      return result;
+    } catch (e) {
+      if (e && e.status === 409) {
+        alert('当前任务状态不允许续跑失败切片（仅 failed/interrupted 且存在失败切片可续跑）');
+        return;
+      }
+      console.error('retryTaskFailedChunks failed:', e);
     }
   },
 

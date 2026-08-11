@@ -58,6 +58,19 @@ export async function deleteTask(projectId, taskId) {
   return _jsonOrThrow(res);
 }
 
+// v2.7: retry reuses the same task row — no new task is created.
+// API_BASE already includes the /api prefix, so the path is tasks/<id>/retry.
+export async function retryTask(taskId) {
+  const r = await fetch(`${API_BASE}/tasks/${taskId}/retry`, { method: 'POST' });
+  if (!r.ok) {
+    const text = await r.text().catch(() => '');
+    const err = new Error(`retry failed: ${r.status} ${text}`);
+    err.status = r.status;
+    throw err;
+  }
+  return r.json();
+}
+
 // Map a backend task row to the shape the rest of the UI expects.
 export function rowToTask(row) {
   if (!row) return null;
@@ -74,12 +87,21 @@ export function rowToTask(row) {
   const progress = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
   let failedChunks = [];
   if (Array.isArray(row.failedIndexes)) {
-    failedChunks = row.failedIndexes.map((idx, i) => ({
-      chunkIndex: idx,
-      message: '',
-      status: '',
-      _order: i,
-    }));
+    // v28: backend now stores per-chunk {chunkIndex, message, status} dicts.
+    // Older rows (pre-v28) may still hold plain chunk indices; treat those as
+    // legacy records with empty message/status so the UI shows "未知错误"
+    // instead of crashing.
+    failedChunks = row.failedIndexes.map((item, i) => {
+      if (item && typeof item === 'object' && Number.isFinite(item.chunkIndex)) {
+        return {
+          chunkIndex: item.chunkIndex,
+          message: typeof item.message === 'string' ? item.message : '',
+          status: Number.isFinite(item.status) ? item.status : (item.status ?? ''),
+          _order: i,
+        };
+      }
+      return { chunkIndex: Number(item), message: '', status: '', _order: i };
+    });
   }
   let parsedChapter = { from: row.chapterFrom || '', to: row.chapterTo || '' };
   return {

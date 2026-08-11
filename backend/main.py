@@ -156,8 +156,9 @@ DB_FILE = os.path.abspath(os.environ.get("STORYMAP_DB", _DEFAULT_DB))
 DB_TIMEOUT = float(os.environ.get("STORYMAP_DB_TIMEOUT", "30"))
 
 # ---------- Fix-7：LLM 调用并发/超时控制 ----------
-LLM_CONCURRENCY = int(os.environ.get("STORYMAP_LLM_CONCURRENCY", "3"))
+LLM_CONCURRENCY = int(os.environ.get("STORYMAP_LLM_CONCURRENCY", "8"))
 SEMAPHORE = asyncio.Semaphore(LLM_CONCURRENCY)
+print(f'[startup] LLM_CONCURRENCY={LLM_CONCURRENCY}', flush=True)
 # 单次 HTTP 请求超时（交给 OpenAI SDK）/ 整个分析请求（含重试）的兜底超时
 LLM_CLIENT_TIMEOUT = float(os.environ.get("STORYMAP_LLM_CLIENT_TIMEOUT", "60"))
 LLM_REQUEST_TIMEOUT = float(os.environ.get("STORYMAP_LLM_REQUEST_TIMEOUT", "120"))
@@ -2565,6 +2566,19 @@ async def create_task_endpoint(pid: str, body: TaskCreateIn):
     )
 
     return {"status": "success", "taskId": task_id, "totalChunks": total_for_task}
+
+
+@app.post("/api/tasks/{task_id}/retry", response_model=dict)
+async def retry_task_endpoint(task_id: str):
+    """v2.7: retry reuses the same task row. Only allowed when the task is in
+    {failed, interrupted} and failed_indexes is non-empty."""
+    try:
+        result = task_engine.retry_failed_chunks(task_id)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="task not found")
+    return {"ok": True, "task_id": task_id, "retry_targets": result}
 
 
 @app.get("/api/projects/{pid}/tasks", response_model=dict)
