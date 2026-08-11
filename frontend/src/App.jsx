@@ -1388,9 +1388,10 @@ export default function App() {
               <p className="nl-about-lead">让每一次立项，都有原文依据。</p>
               <p>小说剧本智能分析工作台服务出版编辑、影视开发与版权评估团队，将长篇小说或剧本整理为人物关系、章节脉络与关系演化，帮助团队更快形成共同理解。</p>
               <div className="nl-about-grid">
-                <div><span>产品版本</span><strong>v2.5</strong></div>
+                <div><span>产品版本</span><strong>v2.6</strong></div>
                 <div><span>交付方式</span><strong>本地 / 私有部署</strong></div>
-                <div><span>作者</span><strong>你们喜爱的老王</strong></div>
+                <div><span>作者</span><strong><a className="nl-about-link" href="https://space.bilibili.com/97727630" target="_blank" rel="noreferrer">B 站 @你们喜爱的老王</a> · <a className="nl-about-link" href="https://github.com/ops120/ai-novel-screenplay-analyzer" target="_blank" rel="noreferrer">GitHub</a></strong></div>
+                <div><span>社区</span><strong><a className="nl-about-link" href="https://linux.do/" target="_blank" rel="noreferrer">LINUX DO</a></strong></div>
                 <div><span>许可协议</span><strong>MIT License</strong></div>
               </div>
             </div>

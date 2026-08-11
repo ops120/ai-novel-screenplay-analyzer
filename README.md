@@ -1,6 +1,6 @@
 # ai-novel-screenplay-analyzer
 
-![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/python-3.10-blue) ![Node](https://img.shields.io/badge/node-20.19%2B-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/python-3.10-blue) ![Node](https://img.shields.io/badge/node-20.19%2B-brightgreen) ![Version](https://img.shields.io/badge/version-v2.7-blue)
 
 ## 小说剧本智能分析工作台
 
@@ -12,6 +12,7 @@
 
 > 不是替你读小说，而是让团队读同一本小说。
 
+## v2.7 续跑失败切片复用任务行
 ## 功能特性
 
 - **多项目管理**：按原著或剧本创建独立项目，支持重命名、切换、导入和导出。
@@ -20,7 +21,7 @@
 - **关系演化**：追踪同一对人物在不同章节中的关系变化。
 - **人物档案**：查看人物的关系数、出现章节、关键事件和可追溯关系信息。
 - **关系行数**：关系描述支持 1/2/3/5 行切换，长文本说明不被截断。
-- **多模型接入**：支持 OpenAI-compatible、火山方舟和阿里百炼协议。
+- **多模型接入**：支持 12 个主流/本地 OpenAI 兼容预设，Base URL 与 Model ID 可自定义，任意 OpenAI 兼容端点皆可接入。
 - **可靠长任务**：支持暂停、继续、失败切片重试、限流降并发和刷新后恢复。
 - **本地优先**：分析数据存储在本机 SQLite，可用于单机或私有部署。
 
@@ -110,11 +111,20 @@ npm run dev
 
 | 协议 | 标识符 | 默认 Base URL | Model ID 示例 |
 | --- | --- | --- | --- |
-| OpenAI-compatible | `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` |
-| 火山方舟 | `volcano` | `https://ark.cn-beijing.volces.com/api/v3` | `ep-xxxxx` |
-| 阿里百炼 | `bailian` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` |
+| OpenAI 官方 | `openai` | `https://api.openai.com/v1` | `gpt-4o / gpt-4-turbo` |
+| DeepSeek | `deepseek` | `https://api.deepseek.com/v1` | `deepseek-chat / deepseek-reasoner / deepseek-v4-flash` |
+| 月之暗面 Kimi | `moonshot` | `https://api.moonshot.cn/v1` | `moonshot-v1-8k / moonshot-v1-32k / moonshot-v1-128k` |
+| 智谱 GLM | `zhipu` | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-plus / glm-4-air / glm-4-flash` |
+| 通义千问（OpenAI 兼容） | `dashscope` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus / qwen-turbo / qwen-max` |
+| 火山方舟 | `volcano` | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-pro / doubao-lite` |
+| 阿里百炼（原生） | `bailian` | `https://dashscope.aliyuncs.com/api/v1` | `qwen-plus / qwen-max` |
+| OpenRouter | `openrouter` | `https://openrouter.ai/api/v1` | 任意模型名（Claude/Gemini/Llama 转发） |
+| vLLM（自部署） | `vllm` | `http://localhost:8000/v1` | 本地模型名 |
+| Ollama（自部署） | `ollama` | `http://localhost:11434/v1` | 本地模型名 |
+| LM Studio（自部署） | `lmstudio` | `http://localhost:1234/v1` | 本地模型名 |
+| 自定义 OpenAI 兼容 | `custom` | 自定义 | 任意实现 /chat/completions 的端点 |
 
-MiniMax M3 等兼容 OpenAI 接口的模型，可选择 `openai` 协议并填写对应的 Base URL 与 Model ID。
+MiniMax M3、DeepSeek 等兼容 OpenAI 接口的模型，选择对应预设或 `custom` 并填写 Base URL 与 Model ID 即可。
 
 > API Key 只在本地配置。不要把真实密钥写入 README、源码或提交到版本控制。
 
@@ -163,9 +173,9 @@ MiniMax M3 等兼容 OpenAI 接口的模型，可选择 `openai` 协议并填写
 
 ![高级功能：次数和范围](demo/%E9%AB%98%E7%BA%A7%E5%8A%9F%E8%83%BD%20%E6%AC%A1%E6%95%B0%E5%92%8C%E8%8C%83%E5%9B%B4.png)
 
-#### 异名同人合并
+#### 异名同人合并（多人映射：多别名→同一主名）
 
-不同人名可能是同一人（如「韩老魔」「韩跑跑」=「韩立」）。顶栏「别名管理」可建立别名→主名映射：别名节点在图上变灰虚线连向主名节点，双方连向同一对象的关系边自动合并（次数累加，边上显示「关系（别名）」）。删除映射即可撤销，不改动原始分析数据。
+不同人名可能是同一人（如「韩老魔」「韩跑跑」→「韩立」）。顶栏「别名管理」可为一个主名登记多个别名，建立别名→主名映射：别名节点在图上变灰虚线连向主名节点，双方连向同一对象的关系边自动合并（次数累加，边上显示「关系（别名）」）。删除映射即可撤销，不改动原始分析数据。
 
 #### 关系行数
 
@@ -225,7 +235,7 @@ npm run check:api-endpoints
 | `STORYMAP_HOST` | 后端监听地址 | `127.0.0.1` |
 | `STORYMAP_PORT` | 后端监听端口 | `28000` |
 | `STORYMAP_DB` | SQLite 文件路径 | `storymap.db` |
-| `STORYMAP_LLM_CONCURRENCY` | LLM 并发数 | `3` |
+| `STORYMAP_LLM_CONCURRENCY` | LLM 并发数 | `8` |
 | `STORYMAP_LLM_REQUEST_TIMEOUT` | 单次分析请求超时（秒） | `120` |
 | `STORYMAP_CORS_ORIGINS` | 自定义 CORS 来源列表 | 空 |
 
@@ -275,7 +285,7 @@ npm run check:api-endpoints
 
 ## 作者
 
-你们喜爱的老王 — [B 站 @你们喜爱的老王](https://space.bilibili.com/97727630)
+你们喜爱的老王 — [B 站 @你们喜爱的老王](https://space.bilibili.com/97727630) · [GitHub](https://github.com/ops120/ai-novel-screenplay-analyzer)
 
 ---
 

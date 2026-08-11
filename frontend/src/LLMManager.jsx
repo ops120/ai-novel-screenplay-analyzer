@@ -2,9 +2,18 @@ import React, { useState } from 'react';
 import { useStore } from './store';
 
 const PROTOCOLS = [
-  { value: 'openai', label: 'OpenAI', defaultUrl: 'https://api.openai.com/v1' },
-  { value: 'volcano', label: '火山方舟', defaultUrl: 'https://ark.cn-beijing.volces.com/api/v3' },
-  { value: 'bailian', label: '阿里百炼', defaultUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' }
+  { value: 'openai',     label: 'OpenAI 官方',                 defaultUrl: 'https://api.openai.com/v1',                        hint: 'gpt-4o / gpt-4-turbo / gpt-3.5-turbo / o1-...' },
+  { value: 'deepseek',   label: 'DeepSeek',                    defaultUrl: 'https://api.deepseek.com/v1',                      hint: 'deepseek-chat / deepseek-reasoner / deepseek-v4-flash ...' },
+  { value: 'moonshot',   label: '月之暗面 Kimi',               defaultUrl: 'https://api.moonshot.cn/v1',                        hint: 'moonshot-v1-8k / moonshot-v1-32k / moonshot-v1-128k ...' },
+  { value: 'zhipu',      label: '智谱 GLM',                    defaultUrl: 'https://open.bigmodel.cn/api/paas/v4',              hint: 'glm-4-plus / glm-4-air / glm-4-flash ...' },
+  { value: 'dashscope',  label: '通义千问 (OpenAI 兼容)',      defaultUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',  hint: 'qwen-plus / qwen-turbo / qwen-max / qwen-long ...' },
+  { value: 'volcano',    label: '火山方舟',                    defaultUrl: 'https://ark.cn-beijing.volces.com/api/v3',           hint: 'doubao-pro / doubao-lite / doubao-pro-32k ...' },
+  { value: 'bailian',    label: '阿里百炼 (DashScope 原生)',   defaultUrl: 'https://dashscope.aliyuncs.com/api/v1',             hint: 'qwen-plus / qwen-max / qwen-turbo ...' },
+  { value: 'openrouter', label: 'OpenRouter',                  defaultUrl: 'https://openrouter.ai/api/v1',                       hint: '任意模型名（含 Claude / Gemini / Llama 转发）' },
+  { value: 'vllm',       label: 'vLLM (自部署)',               defaultUrl: 'http://localhost:8000/v1',                          hint: '任意已加载的本地模型名（如 meta-llama/Llama-3-...）' },
+  { value: 'ollama',     label: 'Ollama (自部署)',             defaultUrl: 'http://localhost:11434/v1',                         hint: '任意已安装的本地模型名（如 llama3 / qwen2 ...）' },
+  { value: 'lmstudio',   label: 'LM Studio (自部署)',          defaultUrl: 'http://localhost:1234/v1',                          hint: '任意已加载的本地模型名' },
+  { value: 'custom',     label: '自定义 / 其他 OpenAI 兼容',   defaultUrl: '',                                                  hint: '任意实现 /chat/completions 的端点' }
 ];
 
 // v2.4：颜色 token 映射 — 把硬编码色值改成 var(--*) 引用，自动跟随主题
@@ -151,7 +160,7 @@ export default function LLMManager({ onClose }) {
                 </select>
                 
                 <input 
-                  placeholder="Model ID（如：qwen-plus）" 
+                  placeholder={PROTOCOLS.find(p => p.value === formData.protocol)?.hint || 'Model ID'} 
                   value={formData.model_id}
                   onChange={e => setFormData({...formData, model_id: e.target.value})}
                   style={inputStyle}

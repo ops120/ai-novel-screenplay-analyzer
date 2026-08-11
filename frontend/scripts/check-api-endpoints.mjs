@@ -48,6 +48,10 @@ for (const file of walk(path.join(ROOT, 'src'))) {
   const text = fs.readFileSync(file, 'utf8');
   const lines = text.split(/\r?\n/);
   lines.forEach((line, idx) => {
+    // v2.6：LLMManager.jsx 的 PROTOCOLS 预设 defaultUrl 是 LLM 供应商模型端点
+    // （vLLM 默认 http://localhost:8000/v1、Ollama 11434、LM Studio 1234），
+    // 属于自部署模型地址而非后端端口，扫描器不拦截此类行。
+    if (path.basename(file) === 'LLMManager.jsx' && /defaultUrl\s*:/.test(line)) return;
     for (const { re, why } of FORBIDDEN) {
       const m = line.match(re);
       if (m) {

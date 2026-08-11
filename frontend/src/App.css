@@ -1413,6 +1413,8 @@
 }
 .nl-about-grid span { display: block; color: var(--ink-faint); font-size: 10px; }
 .nl-about-grid strong { display: block; margin-top: 4px; color: var(--ink); font-size: 12px; font-weight: 600; }
+.nl-about-grid a.nl-about-link { color: var(--accent, #5b8def); text-decoration: none; }
+.nl-about-grid a.nl-about-link:hover { text-decoration: underline; }
 .nl-about-foot {
   padding: 12px 26px 15px;
   color: var(--ink-faint);
@@ -2012,7 +2014,7 @@ mark {
 
 
 
-/* ÒìÃûÍ¬ÈËºÏ²¢£º±ðÃû¹ÜÀíÃæ°å */
+/* ï¿½ï¿½ï¿½ï¿½Í¬ï¿½ËºÏ²ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ */
 .alias-panel {
   display: flex;
   flex-direction: column;
