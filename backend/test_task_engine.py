@@ -883,8 +883,8 @@ if __name__ == "__main__":
 class FinalizeStatusTest(unittest.TestCase):
     """v2.7 root-cause fix: _finalize must not mark completed unless the task
     is actually fully processed (completed + failed_count >= total_chunks).
-    Otherwise an unfinished task would look terminal and hide the pause/continue
-    buttons in the UI."""
+    v2.7b: also requires is_full before marking failed - otherwise partial
+    failures look terminal and hide the pause/continue buttons in the UI."""
 
     def _make_runner(self, cancelled=False):
         runner = mock.MagicMock()
@@ -920,14 +920,27 @@ class FinalizeStatusTest(unittest.TestCase):
         self.assertEqual(args[1], "interrupted")
         self.assertIsNotNone(kwargs.get("finished_at"))
 
-    def test_finalize_marks_failed_when_any_failure(self):
+    def test_finalize_marks_failed_when_full_with_failures(self):
         import task_engine
-        # failed>0 wins regardless of fullness
+        # v2.7b: failed only fires when is_full AND failures exist
+        # completed+failed (11) >= total (10) AND failed_now>0 -> failed
         row = {"completed": 10, "failed_count": 1, "total_chunks": 10}
         upd = self._call_finalize(row)
         args, kwargs = upd.call_args
         self.assertEqual(args[0], "task-x")
         self.assertEqual(args[1], "failed")
+        self.assertIsNotNone(kwargs.get("finished_at"))
+
+    def test_finalize_marks_interrupted_when_partial_with_failures(self):
+        import task_engine
+        # v2.7b root-cause: partial failures (NOT is_full) must NOT mark failed,
+        # otherwise user sees "task stopped just because of failures" misleadingly.
+        # completed+failed (310) < total (1594) -> interrupted (可继续)
+        row = {"completed": 302, "failed_count": 8, "total_chunks": 1594}
+        upd = self._call_finalize(row)
+        args, kwargs = upd.call_args
+        self.assertEqual(args[0], "task-x")
+        self.assertEqual(args[1], "interrupted")
         self.assertIsNotNone(kwargs.get("finished_at"))
 
     def test_finalize_cancelled_takes_priority(self):

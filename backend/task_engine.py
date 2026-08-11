@@ -457,11 +457,16 @@ def _finalize(task_id, runner, failed_count):
     has_extra = bool(runner.extra_pending)
     if runner.cancel_event.is_set():
         status = "cancelled"
-    elif failed_now > 0:
+    elif is_full and failed_now > 0:
+        # v2.7b: 仅在"全部跑完且有失败"时才判 failed。
+        # 之前"任何失败就 failed"会让未跑完的任务被误判为终态，
+        # 用户看到的"有失败就停了"实际是 _finalize 提前收尾造成的。
         status = "failed"
     elif is_full and not has_extra:
         status = "completed"
     else:
+        # 未跑完（completed+failed_count < total）或还有 extra_pending 待消化 → interrupted
+        # 用户视角：可继续 / 续跑失败切片
         status = "interrupted"
     update_task_status(task_id, status, finished_at=now_iso())
     RUNNERS.pop(task_id, None)
