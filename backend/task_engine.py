@@ -39,6 +39,11 @@ RATE_LIMIT_WINDOW = 3
 MIN_CONCURRENCY = 1
 MAX_CONCURRENCY = 8
 
+# v2.8: 自动重试预算——切片级（worker 内 transient 重试）+ 任务级（_finalize 重启）
+MAX_CHUNK_AUTO_RETRIES = 2  # 单切片 transient 错误（504/429/503）自动重试次数
+MAX_TASK_AUTO_RESTARTS = 3  # 任务级 auto-restart 轮数上限（failed → 自动 retry_failed_chunks）
+TRANSIENT_STATUS_CODES = {504, 429, 503}  # 视为可重试的瞬时错误
+
 STATUS_TERMINAL = {"completed", "failed", "cancelled"}
 STATUS_ACTIVE = {"queued", "running", "paused"}
 
@@ -109,6 +114,8 @@ class RunnerState:
     active_workers: int = 0
     asyncio_task: Optional[Any] = None  # concurrent.futures.Future from bg loop
     extra_pending: list = field(default_factory=list)  # v2.7b: retry-in-flight chunks queued by retry_failed_chunks
+    retry_counts: dict = field(default_factory=dict)  # v2.8: chunkIndex -> worker 内 transient 自动重试次数
+    auto_restart_count: int = 0  # v2.8: 任务级 auto-restart 轮数（_finalize 触发）
 
     def __post_init__(self):
         # Events must be created on the background loop.
@@ -220,7 +227,8 @@ def fetch_task_row(task_id):
 
 
 def update_task_progress(task_id, completed, success_count, failed_count,
-                         failed_indexes, rate_limit_count=None, degraded=None):
+                         failed_indexes, rate_limit_count=None, degraded=None,
+                         last_completed=None):
     import main
     conn = main.get_db()
     try:
@@ -228,7 +236,8 @@ def update_task_progress(task_id, completed, success_count, failed_count,
                 "failed_indexes=?", "last_completed=?", "updated_at=?"]
         params = [completed, success_count, failed_count,
                   json.dumps(list(failed_indexes), ensure_ascii=False),
-                  completed, now_iso()]
+                  completed if last_completed is None else last_completed,
+                  now_iso()]
         if rate_limit_count is not None:
             sets.append("rate_limit_count=?")
             params.append(rate_limit_count)
@@ -291,6 +300,7 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                    chapter_from, chapter_to,
                    total_chunks, chunk_indexes, project_text, ranges,
                    start_index=0, retry_remapped=None, retry_indexes=None,
+                   extra_indexes=None,
                    llm_request_timeout=None):
     """Drive a worker pool over chunk_indexes for the given task.
 
@@ -315,6 +325,10 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
         targets = list(retry_remapped)
     else:
         targets = list(chunk_indexes[start_index:])
+    if extra_indexes:
+        # v28.2: ????????????????????? start_index ?????
+        # ?????????????????????????? remap + ???
+        targets = sorted(set(targets) | set(extra_indexes))
 
     update_task_status(task_id, "running", started_at=now_iso())
 
@@ -326,7 +340,9 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
         success_box = [int(prior.get("success_count", 0) or 0)]
         fail_box = [0]
     else:
-        completed_box = [start_index]
+        # v28.2: completed ??????0 ???last_completed = start_index + completed?
+        # ??? start_index ?????continue ??????? 1594/1292 ????????
+        completed_box = [0]
         success_box = [0]
         fail_box = [0]
     failed_indexes: list = []  # v28: list of {chunkIndex, message, status} dicts (was list of ints)
@@ -371,6 +387,8 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                             idx = runner.extra_pending.pop(0)
                     if idx is None:
                         return
+                    # v2.8: worker 内 transient 自动重试开关
+                    should_count = [True]  # mutable: 透传到 finally
                     try:
                         chunk_text = project_text[idx * chunk_size : (idx + 1) * chunk_size]
                         chapter = _get_chapter_for_chunk(idx, chunk_size, ranges) or ""
@@ -394,13 +412,32 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                                 fail_box[0] += 1
                                 print(f"warn: task {task_id} persist failed for chunk {idx}: {e}", flush=True)
                         else:
-                            failed_indexes.append({
-                                "chunkIndex": idx,
-                                "message": str(result.get("message") or "")[:300] or f"HTTP {result.get('status_code') or '?'}",
-                                "status": result.get("status_code") or 0,
-                            })
-                            fail_box[0] += 1
                             sc = result.get("status_code") or 0
+                            # v2.8: 瞬时错误（504/429/503）自动重试，预算内透明 requeue
+                            if sc in TRANSIENT_STATUS_CODES:
+                                current = runner.retry_counts.get(idx, 0)
+                                if current < MAX_CHUNK_AUTO_RETRIES:
+                                    runner.retry_counts[idx] = current + 1
+                                    async with work_lock:
+                                        work_deque.append(idx)
+                                    should_count[0] = False
+                                    print(f"warn: task {task_id} chunk {idx} transient retry {current + 1}/{MAX_CHUNK_AUTO_RETRIES} (status={sc})", flush=True)
+                                else:
+                                    # 重试用尽，记为最终失败
+                                    failed_indexes.append({
+                                        "chunkIndex": idx,
+                                        "message": (str(result.get("message") or "")[:300] or f"HTTP {sc}") + f"（已自动重试 {current} 次）",
+                                        "status": sc,
+                                    })
+                                    fail_box[0] += 1
+                            else:
+                                # 非瞬时错误：直接记失败
+                                failed_indexes.append({
+                                    "chunkIndex": idx,
+                                    "message": str(result.get("message") or "")[:300] or f"HTTP {result.get('status_code') or '?'}",
+                                    "status": result.get("status_code") or 0,
+                                })
+                                fail_box[0] += 1
                             if sc in (429, 503):
                                 runner.rate_limit_count += 1
                                 if runner.rate_limit_count >= RATE_LIMIT_WINDOW and not runner.degraded:
@@ -417,16 +454,19 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                         fail_box[0] += 1
                         print(f"warn: task {task_id} chunk {idx} error: {e!r}", flush=True)
                     finally:
-                        completed_box[0] += 1
-                        update_task_progress(
-                            task_id,
-                            completed_box[0],
-                            success_box[0],
-                            fail_box[0],
-                            failed_indexes,
-                            rate_limit_count=runner.rate_limit_count,
-                            degraded=runner.degraded,
-                        )
+                        # v2.8: transient 自动重试时不计数、不写 DB（透明重试）
+                        if should_count[0]:
+                            completed_box[0] += 1
+                            update_task_progress(
+                                task_id,
+                                completed_box[0],
+                                success_box[0],
+                                fail_box[0],
+                                failed_indexes,
+                                rate_limit_count=runner.rate_limit_count,
+                                degraded=runner.degraded,
+                                last_completed=start_index + completed_box[0],
+                            )
                 finally:
                     await release_slot()
         except asyncio.CancelledError:
@@ -468,6 +508,62 @@ def _finalize(task_id, runner, failed_count):
         # 未跑完（completed+failed_count < total）或还有 extra_pending 待消化 → interrupted
         # 用户视角：可继续 / 续跑失败切片
         status = "interrupted"
+    
+    # v2.8: 任务级 auto-restart——failed 时自动用 failed_indexes 重新跑
+    # 用户目标"系统自动跑完"：瞬时失败自动扛，persistent 失败重试到上限才放手
+    if status == "failed" and failed_now > 0 and runner.auto_restart_count < MAX_TASK_AUTO_RESTARTS:
+        try:
+            failed_indexes_raw = json.loads(row.get("failed_indexes") or "[]")
+        except (TypeError, ValueError):
+            failed_indexes_raw = []
+        retry_targets = sorted({
+            item["chunkIndex"] for item in failed_indexes_raw
+            if isinstance(item, dict) and "chunkIndex" in item
+        })
+        if retry_targets:
+            # 重置 DB 失败态、保留累计进度
+            try:
+                import main as _main
+                conn = _main.get_db()
+                try:
+                    conn.execute(
+                        "UPDATE tasks SET failed_indexes='[]', failed_count=0, error='', updated_at=? WHERE id=?",
+                        (now_iso(), task_id),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                # 重置 retry_counts（worker 内 transient 重试预算）
+                runner.retry_counts = {}
+                runner.auto_restart_count += 1
+                update_task_status(task_id, "running")
+                # 重读 project_text / ranges
+                project_text = _main._project_text_or_404(row["project_id"])
+                ranges = _main._detect_chapter_ranges(project_text)
+                print(f"info: task {task_id} auto-restart {runner.auto_restart_count}/{MAX_TASK_AUTO_RESTARTS}, retrying {len(retry_targets)} failed chunks", flush=True)
+                # 复用同一 RunnerState，新提交 run_task（仅跑失败切片）
+                submit_run_task(
+                    task_id=task_id,
+                    pid=row["project_id"],
+                    kind=row["kind"],
+                    chunk_size=row["chunk_size"],
+                    concurrency=row["concurrency"],
+                    llm_model_id=row["llm_model_id"],
+                    system_prompt=row["system_prompt"] or "",
+                    model_name=row["model_name"] or "",
+                    chapter_from=row["chapter_from"] or "",
+                    chapter_to=row["chapter_to"] or "",
+                    total_chunks=row["total_chunks"],
+                    chunk_indexes=list(range(row["total_chunks"])),
+                    project_text=project_text,
+                    ranges=ranges,
+                    retry_indexes=retry_targets,
+                )
+                return  # 不判终态，保留 RUNNERS
+            except Exception as e:
+                print(f"warn: task {task_id} auto-restart failed: {e!r}", flush=True)
+                # 走正常 finalize 收尾
+    
     update_task_status(task_id, status, finished_at=now_iso())
     RUNNERS.pop(task_id, None)
 

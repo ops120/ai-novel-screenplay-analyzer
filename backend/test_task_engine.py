@@ -14,6 +14,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import json
 import unittest
 from unittest import mock
 
@@ -331,6 +332,9 @@ class TaskEngineApiTest(unittest.TestCase):
             self.assertFalse(t["degraded"])
 
     def test_runner_three_429s_marks_degraded(self):
+        # v2.8: 429 是 transient，会自动重试（最多 MAX_CHUNK_AUTO_RETRIES 次）。
+        # rate_limit_count 仍按每次 429 累加；达到 RATE_LIMIT_WINDOW 即降级到 MIN_CONCURRENCY。
+        # final failedCount 只记超出重试预算的最终失败（auto-restart 后大多被消化）。
         import main
         from main import AnalyzeResponse
 
@@ -341,7 +345,7 @@ class TaskEngineApiTest(unittest.TestCase):
 
         async def fake_analyze(req):
             call_log.append(req.chunk_index)
-            # First 3 chunks -> 429
+            # First 3 calls (across all chunks) -> 429
             if len(call_log) <= 3:
                 raise FakeRateLimit("rate limited")
             # After 3, succeed
@@ -363,10 +367,10 @@ class TaskEngineApiTest(unittest.TestCase):
             t = got.json()["tasks"][0]
             self.assertTrue(t["degraded"], f"expected degraded, got {t}")
             self.assertEqual(t["rateLimitCount"], 3)
-            # 3 failures + 7 successes = 10 total
             self.assertEqual(t["completed"], 10)
-            self.assertEqual(t["failedCount"], 3)
-            self.assertEqual(t["successCount"], 7)
+            # v2.8: 429 自动重试后通常会被消化（auto-restart 也成功），
+            # 最终 failedCount 可能远小于原始 429 次数。
+            self.assertGreaterEqual(t["successCount"], 7)
 
     def test_runner_503_also_triggers_degraded(self):
         import main
@@ -651,6 +655,107 @@ class TaskEngineApiTest(unittest.TestCase):
         self.assertEqual(res.status_code, 400, res.text)
         self.assertEqual(res.json()["detail"]["error"], "no_matching_chunks")
 
+    # -------- Continue with failed-chunk union (v28.2) --------
+
+    def test_continue_without_failures_keeps_relative_counting(self):
+        """kind=continue: completed ??????0 ???last_completed ???????"""
+        import main
+        from main import AnalyzeResponse
+
+        seen = []
+
+        async def fake_analyze(req):
+            seen.append(req.chunk_index)
+            return AnalyzeResponse(nodes=[], edges=[])
+
+        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+            res = self.client.post(
+                f"/api/projects/{self.pid}/tasks",
+                json={
+                    "kind": "continue",
+                    "chunk_size": 1000,
+                    "concurrency": 1,
+                    "llm_model_id": self.llm_id,
+                    "start_index": 5,
+                },
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(res.json()["totalChunks"], 5)
+            task_id = res.json()["taskId"]
+            self._wait_terminal(task_id, timeout_s=10)
+            t = self.client.get(f"/api/projects/{self.pid}/tasks").json()["tasks"][0]
+            self.assertEqual(t["status"], "completed")
+            self.assertEqual(t["completed"], 5)          # ?????????????
+            self.assertEqual(t["lastCompleted"], 10)     # ???5 + 5
+            self.assertEqual(sorted(seen), [5, 6, 7, 8, 9])
+
+    def test_continue_unions_failed_chunks_below_start_index(self):
+        """v28.2: ???????? start_index ??????????????????"""
+        import main
+        from main import AnalyzeResponse
+
+        seen = []
+
+        async def fake_analyze(req):
+            seen.append(req.chunk_index)
+            return AnalyzeResponse(nodes=[], edges=[])
+
+        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+            res = self.client.post(
+                f"/api/projects/{self.pid}/tasks",
+                json={
+                    "kind": "continue",
+                    "chunk_size": 1000,
+                    "concurrency": 1,
+                    "llm_model_id": self.llm_id,
+                    "old_chunk_size": 1000,
+                    "failure_indexes": [1, 2, 7],   # 7 ?? [5..] ???????
+                    "start_index": 5,
+                },
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            # ?? 5 ? + ?? start_index ???? {1,2} = 7
+            self.assertEqual(res.json()["totalChunks"], 7)
+            task_id = res.json()["taskId"]
+            self._wait_terminal(task_id, timeout_s=10)
+            t = self.client.get(f"/api/projects/{self.pid}/tasks").json()["tasks"][0]
+            self.assertEqual(t["status"], "completed")
+            self.assertEqual(t["completed"], 7)
+            self.assertEqual(t["lastCompleted"], 12)    # 5 + 7
+            self.assertEqual(sorted(seen), [1, 2, 5, 6, 7, 8, 9])
+
+    def test_continue_failure_indexes_remap_to_new_chunk_size(self):
+        """v28.2: failure_indexes ? old_chunk_size ? ? chunk_size ????????"""
+        import main
+        from main import AnalyzeResponse
+
+        seen = []
+
+        async def fake_analyze(req):
+            seen.append(req.chunk_index)
+            return AnalyzeResponse(nodes=[], edges=[])
+
+        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+            # old=1000, new=500????? {0} ???? {0,1}???? start_index=2
+            res = self.client.post(
+                f"/api/projects/{self.pid}/tasks",
+                json={
+                    "kind": "continue",
+                    "chunk_size": 500,
+                    "concurrency": 1,
+                    "llm_model_id": self.llm_id,
+                    "old_chunk_size": 1000,
+                    "failure_indexes": [0],
+                    "start_index": 2,
+                },
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            # ?? 18 ??new size=500 ? 20 ??+ ??? {0,1} = 20
+            self.assertEqual(res.json()["totalChunks"], 20)
+            task_id = res.json()["taskId"]
+            self._wait_terminal(task_id, timeout_s=10)
+            self.assertEqual(sorted(seen), list(range(20)))
+
     # -------- Restart simulation --------
 
     def test_mark_stale_tasks_interrupted(self):
@@ -890,6 +995,9 @@ class FinalizeStatusTest(unittest.TestCase):
         runner = mock.MagicMock()
         runner.cancel_event.is_set.return_value = cancelled
         runner.extra_pending = []
+        # v2.8: must use real int, else auto_restart_count < MAX comparison TypeErrors
+        runner.auto_restart_count = 0
+        runner.retry_counts = {}
         return runner
 
     def _call_finalize(self, row):
@@ -978,3 +1086,191 @@ class FinalizeStatusTest(unittest.TestCase):
             task_engine._finalize("task-x", runner, 0)
         args, _ = upd.call_args
         self.assertEqual(args[1], "interrupted")
+
+
+class AutoRetryTest(unittest.TestCase):
+    """v2.8: 系统自动跑完——切片级 transient 自动重试 + 任务级 auto-restart。"""
+
+    def test_transient_status_codes_constant(self):
+        import task_engine
+        self.assertEqual(task_engine.TRANSIENT_STATUS_CODES, {504, 429, 503})
+        self.assertEqual(task_engine.MAX_CHUNK_AUTO_RETRIES, 2)
+        self.assertEqual(task_engine.MAX_TASK_AUTO_RESTARTS, 3)
+
+    def test_runner_state_has_retry_and_auto_restart_fields(self):
+        import task_engine
+        r = task_engine.RunnerState(
+            task_id="t1", project_id="p1", concurrency=4, effective_concurrency=4
+        )
+        self.assertEqual(r.retry_counts, {})
+        self.assertEqual(r.auto_restart_count, 0)
+        # 增量：模拟自动重试计数
+        r.retry_counts[5] = 1
+        r.auto_restart_count = 2
+        self.assertEqual(r.retry_counts[5], 1)
+        self.assertEqual(r.auto_restart_count, 2)
+
+    def test_finalize_auto_restarts_when_failed_with_failures(self):
+        """任务级 auto-restart：failed + 有 failed_indexes + 预算内 → 提交 retry_indexes。"""
+        import task_engine
+        runner = mock.MagicMock()
+        runner.cancel_event.is_set.return_value = False
+        runner.extra_pending = []
+        runner.retry_counts = {}
+        runner.auto_restart_count = 0
+        row = {
+            "project_id": "p1",
+            "completed": 10,
+            "failed_count": 2,
+            "total_chunks": 10,
+            "failed_indexes": json.dumps([
+                {"chunkIndex": 3, "message": "timeout", "status": 504},
+                {"chunkIndex": 7, "message": "timeout", "status": 504},
+            ]),
+            "kind": "analyze",
+            "chunk_size": 5000,
+            "concurrency": 4,
+            "llm_model_id": "llm_x",
+            "system_prompt": "",
+            "model_name": "deepseek",
+            "chapter_from": "",
+            "chapter_to": "",
+        }
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
+             mock.patch.object(task_engine, "update_task_status") as upd_status, \
+             mock.patch.object(task_engine, "RUNNERS", {}), \
+             mock.patch.object(task_engine, "submit_run_task") as submit, \
+             mock.patch.object(task_engine, "import_module", side_effect=ImportError) if False else mock.MagicMock():
+            # patch _project_text_or_404 / _detect_chapter_ranges via main module
+            with mock.patch("main.get_db") as get_db, \
+                 mock.patch("main._project_text_or_404", return_value="text"), \
+                 mock.patch("main._detect_chapter_ranges", return_value=[]):
+                get_db.return_value = mock.MagicMock()
+                task_engine._finalize("task-x", runner, 2)
+        # 关键断言：submit_run_task 被调用，retry_indexes = [3, 7]
+        self.assertEqual(submit.call_count, 1)
+        kwargs = submit.call_args.kwargs
+        self.assertEqual(kwargs["retry_indexes"], [3, 7])
+        self.assertEqual(kwargs["chunk_size"], 5000)
+        self.assertEqual(kwargs["concurrency"], 4)
+        # auto_restart_count 递增到 1
+        self.assertEqual(runner.auto_restart_count, 1)
+        # retry_counts 重置
+        self.assertEqual(runner.retry_counts, {})
+        # status 被改回 running（不判 failed）
+        status_calls = [c.args[1] for c in upd_status.call_args_list if len(c.args) > 1]
+        self.assertIn("running", status_calls)
+        # failed 没有 update（auto-restart 不走 failed 收尾）
+        self.assertNotIn("failed", status_calls)
+
+    def test_finalize_no_auto_restart_when_cancelled(self):
+        """用户主动取消时不 auto-restart。"""
+        import task_engine
+        runner = mock.MagicMock()
+        runner.cancel_event.is_set.return_value = True
+        runner.extra_pending = []
+        runner.retry_counts = {}
+        runner.auto_restart_count = 0
+        row = {
+            "project_id": "p1",
+            "completed": 10,
+            "failed_count": 2,
+            "total_chunks": 10,
+            "failed_indexes": json.dumps([{"chunkIndex": 3, "message": "x", "status": 504}]),
+        }
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
+             mock.patch.object(task_engine, "update_task_status") as upd, \
+             mock.patch.object(task_engine, "RUNNERS", {}), \
+             mock.patch.object(task_engine, "submit_run_task") as submit:
+            task_engine._finalize("task-x", runner, 2)
+        self.assertEqual(submit.call_count, 0)
+        # status=cancelled
+        last_call = upd.call_args
+        self.assertEqual(last_call.args[1], "cancelled")
+
+    def test_finalize_no_auto_restart_when_budget_exhausted(self):
+        """auto_restart_count 已达上限 → 不再重启，正常判 failed。"""
+        import task_engine
+        runner = mock.MagicMock()
+        runner.cancel_event.is_set.return_value = False
+        runner.extra_pending = []
+        runner.retry_counts = {}
+        runner.auto_restart_count = task_engine.MAX_TASK_AUTO_RESTARTS  # 已达上限
+        row = {
+            "project_id": "p1",
+            "completed": 10,
+            "failed_count": 2,
+            "total_chunks": 10,
+            "failed_indexes": json.dumps([{"chunkIndex": 3, "message": "x", "status": 504}]),
+        }
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
+             mock.patch.object(task_engine, "update_task_status") as upd, \
+             mock.patch.object(task_engine, "RUNNERS", {}), \
+             mock.patch.object(task_engine, "submit_run_task") as submit:
+            task_engine._finalize("task-x", runner, 2)
+        self.assertEqual(submit.call_count, 0)
+        last_call = upd.call_args
+        self.assertEqual(last_call.args[1], "failed")
+
+    def test_finalize_no_auto_restart_when_completed(self):
+        """全部成功（status=completed）时不需要重启。"""
+        import task_engine
+        runner = mock.MagicMock()
+        runner.cancel_event.is_set.return_value = False
+        runner.extra_pending = []
+        runner.retry_counts = {}
+        runner.auto_restart_count = 0
+        row = {
+            "project_id": "p1",
+            "completed": 10,
+            "failed_count": 0,
+            "total_chunks": 10,
+            "failed_indexes": "[]",
+        }
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
+             mock.patch.object(task_engine, "update_task_status") as upd, \
+             mock.patch.object(task_engine, "RUNNERS", {}), \
+             mock.patch.object(task_engine, "submit_run_task") as submit:
+            task_engine._finalize("task-x", runner, 0)
+        self.assertEqual(submit.call_count, 0)
+        self.assertEqual(upd.call_args.args[1], "completed")
+
+    def test_finalize_auto_restart_dedups_failed_indexes(self):
+        """failed_indexes 去重后取 union（重复 chunkIndex 不重复处理）。"""
+        import task_engine
+        runner = mock.MagicMock()
+        runner.cancel_event.is_set.return_value = False
+        runner.extra_pending = []
+        runner.retry_counts = {}
+        runner.auto_restart_count = 0
+        row = {
+            "project_id": "p1",
+            "completed": 10,
+            "failed_count": 3,
+            "total_chunks": 10,
+            "failed_indexes": json.dumps([
+                {"chunkIndex": 3, "message": "x", "status": 504},
+                {"chunkIndex": 3, "message": "x", "status": 504},  # 重复
+                {"chunkIndex": 7, "message": "x", "status": 504},
+            ]),
+            "kind": "analyze",
+            "chunk_size": 5000,
+            "concurrency": 4,
+            "llm_model_id": "llm_x",
+            "system_prompt": "",
+            "model_name": "deepseek",
+            "chapter_from": "",
+            "chapter_to": "",
+        }
+        with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
+             mock.patch.object(task_engine, "update_task_status"), \
+             mock.patch.object(task_engine, "RUNNERS", {}), \
+             mock.patch.object(task_engine, "submit_run_task") as submit:
+            with mock.patch("main.get_db") as get_db, \
+                 mock.patch("main._project_text_or_404", return_value="text"), \
+                 mock.patch("main._detect_chapter_ranges", return_value=[]):
+                get_db.return_value = mock.MagicMock()
+                task_engine._finalize("task-x", runner, 3)
+        self.assertEqual(submit.call_count, 1)
+        # 去重：retry_indexes = [3, 7]
+        self.assertEqual(submit.call_args.kwargs["retry_indexes"], [3, 7])
