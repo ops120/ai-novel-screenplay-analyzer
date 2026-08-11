@@ -658,7 +658,7 @@ class TaskEngineApiTest(unittest.TestCase):
     # -------- Continue with failed-chunk union (v28.2) --------
 
     def test_continue_without_failures_keeps_relative_counting(self):
-        """kind=continue: completed ??????0 ???last_completed ???????"""
+        """kind=continue: completed 从 0 起算，last_completed 相对累加"""
         import main
         from main import AnalyzeResponse
 
@@ -685,12 +685,12 @@ class TaskEngineApiTest(unittest.TestCase):
             self._wait_terminal(task_id, timeout_s=10)
             t = self.client.get(f"/api/projects/{self.pid}/tasks").json()["tasks"][0]
             self.assertEqual(t["status"], "completed")
-            self.assertEqual(t["completed"], 5)          # ?????????????
-            self.assertEqual(t["lastCompleted"], 10)     # ???5 + 5
+            self.assertEqual(t["completed"], 5)          # 本次续跑完成的切片数
+            self.assertEqual(t["lastCompleted"], 10)     # start_index 5 + completed 5
             self.assertEqual(sorted(seen), [5, 6, 7, 8, 9])
 
     def test_continue_unions_failed_chunks_below_start_index(self):
-        """v28.2: ???????? start_index ??????????????????"""
+        """v28.2: 合并 start_index 之前的历史失败切片到续跑目标"""
         import main
         from main import AnalyzeResponse
 
@@ -709,12 +709,12 @@ class TaskEngineApiTest(unittest.TestCase):
                     "concurrency": 1,
                     "llm_model_id": self.llm_id,
                     "old_chunk_size": 1000,
-                    "failure_indexes": [1, 2, 7],   # 7 ?? [5..] ???????
+                    "failure_indexes": [1, 2, 7],   # 7 已在 [5..] 主目标内，只补 {1,2}
                     "start_index": 5,
                 },
             )
             self.assertEqual(res.status_code, 200, res.text)
-            # ?? 5 ? + ?? start_index ???? {1,2} = 7
+            # 主目标 5 个 + 补跑 start_index 之前的 {1,2} = 7
             self.assertEqual(res.json()["totalChunks"], 7)
             task_id = res.json()["taskId"]
             self._wait_terminal(task_id, timeout_s=10)
@@ -725,7 +725,7 @@ class TaskEngineApiTest(unittest.TestCase):
             self.assertEqual(sorted(seen), [1, 2, 5, 6, 7, 8, 9])
 
     def test_continue_failure_indexes_remap_to_new_chunk_size(self):
-        """v28.2: failure_indexes ? old_chunk_size ? ? chunk_size ????????"""
+        """v28.2: failure_indexes 按 old_chunk_size remap 到新 chunk_size"""
         import main
         from main import AnalyzeResponse
 
@@ -736,7 +736,7 @@ class TaskEngineApiTest(unittest.TestCase):
             return AnalyzeResponse(nodes=[], edges=[])
 
         with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
-            # old=1000, new=500????? {0} ???? {0,1}???? start_index=2
+            # old=1000, new=500：旧 {0} 覆盖新 {0,1}，且 start_index=2 之前均补跑
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -750,7 +750,7 @@ class TaskEngineApiTest(unittest.TestCase):
                 },
             )
             self.assertEqual(res.status_code, 200, res.text)
-            # ?? 18 ??new size=500 ? 20 ??+ ??? {0,1} = 20
+            # 主目标 18 个（new size=500 共 20 个 - start_index 2）+ 补跑 {0,1} = 20
             self.assertEqual(res.json()["totalChunks"], 20)
             task_id = res.json()["taskId"]
             self._wait_terminal(task_id, timeout_s=10)

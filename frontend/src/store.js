@@ -347,6 +347,21 @@ export const useStore = create((set, get) => {
       ? Math.min(8, Math.max(1, t.concurrency))
       : 3;
     try {
+      // v28.2: 续跑时把本项目下历史失败任务（cancelled/failed/interrupted）的失败切片也一并收集，
+      // 避免失败任务越积越多（retry 只用自己的失败索引）
+      const allTasks = get().tasks || [];
+      const failedIndexSet = new Set((t.failedChunks || []).map(c => c.chunkIndex));
+      if (t.kind !== 'retry') {
+        for (const other of allTasks) {
+          if (other.id === taskId) continue;
+          if (String(other.projectId) !== String(t.projectId)) continue;
+          if (!['cancelled', 'failed', 'interrupted'].includes(other.status)) continue;
+          for (const c of (other.failedChunks || [])) {
+            if (Number.isFinite(c.chunkIndex)) failedIndexSet.add(c.chunkIndex);
+          }
+        }
+      }
+      const failureIndexes = Array.from(failedIndexSet).sort((a, b) => a - b);
       const payload = t.kind === 'retry'
         ? {
             kind: 'retry',
@@ -367,6 +382,9 @@ export const useStore = create((set, get) => {
             chapter_from: t.chapterFrom || '',
             chapter_to: t.chapterTo || '',
             start_index: t.lastCompleted || 0,
+            // v28.2: 续跑时把历史失败索引（旧分片大小）一并带上，后端 remap 后补跑 start_index 之前的部分
+            old_chunk_size: t.chunkSize || 1000,
+            failure_indexes: failureIndexes,
             text: null,
           };
       const created = await apiCreateTask(t.projectId, payload);

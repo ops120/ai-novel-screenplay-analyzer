@@ -2469,6 +2469,7 @@ async def create_task_endpoint(pid: str, body: TaskCreateIn):
     now = task_engine.now_iso()
     start_index = 0
     retry_remapped = None
+    extra_indexes = None
     kind = body.kind
 
     if kind == "retry":
@@ -2495,7 +2496,17 @@ async def create_task_endpoint(pid: str, body: TaskCreateIn):
                 "status": "error", "error": "no_remaining",
                 "message": "no remaining chunks to continue",
             })
-        total_for_task = len(chunk_indexes) - start_index
+        extra_indexes = None
+        # v28.2: 续跑额外目标：start_index 之前的历史失败切片
+        # （前端按旧 chunk_size 上报，remap 到当前 chunk_size 后过滤）
+        if body.failure_indexes:
+            old_size = body.old_chunk_size or chunk_size
+            remapped = task_engine.remap_indexes(body.failure_indexes, old_size, chunk_size)
+            available = set(chunk_indexes)
+            extra = sorted(i for i in remapped if i in available and i < start_index)
+            if extra:
+                extra_indexes = extra
+        total_for_task = len(chunk_indexes) - start_index + (len(extra_indexes) if extra_indexes else 0)
     else:  # analyze
         total_for_task = len(chunk_indexes)
 
@@ -2563,6 +2574,7 @@ async def create_task_endpoint(pid: str, body: TaskCreateIn):
         ranges=ranges,
         start_index=start_index,
         retry_remapped=retry_remapped,
+        extra_indexes=extra_indexes if kind == "continue" else None,
     )
 
     return {"status": "success", "taskId": task_id, "totalChunks": total_for_task}

@@ -326,8 +326,7 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
     else:
         targets = list(chunk_indexes[start_index:])
     if extra_indexes:
-        # v28.2: ????????????????????? start_index ?????
-        # ?????????????????????????? remap + ???
+        # v28.2: 续跑额外目标（start_index 之前的历史失败切片）与主目标合并
         targets = sorted(set(targets) | set(extra_indexes))
 
     update_task_status(task_id, "running", started_at=now_iso())
@@ -340,8 +339,8 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
         success_box = [int(prior.get("success_count", 0) or 0)]
         fail_box = [0]
     else:
-        # v28.2: completed ??????0 ???last_completed = start_index + completed?
-        # ??? start_index ?????continue ??????? 1594/1292 ????????
+        # v28.2: 续跑新行 completed 从 0 起算（last_completed=completed），
+        # start_index 之前的不计入，避免续跑后进度倒退（如 1594/1292）
         completed_box = [0]
         success_box = [0]
         fail_box = [0]
