@@ -14,7 +14,7 @@ const STATUS_LABELS = {
   idle: '排队中',
   running: '运行中',
   paused: '已暂停',
-  interrupted: '已中断 · 待继续',
+  interrupted: '需手动继续',
   completed: '已完成',
   failed: '有失败',
   cancelled: '已取消',
@@ -24,7 +24,7 @@ const STATUS_ORDER = ['running', 'paused', 'interrupted', 'idle', 'failed', 'com
 
 const KIND_LABELS = {
   analyze: '全新分析',
-  continue: '续跑',
+  continue: '从断点续跑',
   retry: '重试失败',
 };
 
@@ -33,7 +33,7 @@ function statusClass(status) {
 }
 
 function formatRange(from, to) {
-  if (!from && !to) return '全部章节';
+  if (!from && !to) return '';
   if (from && to) return `第 ${from} 章 – 第 ${to} 章`;
   if (from) return `第 ${from} 章起`;
   if (to) return `到第 ${to} 章止`;
@@ -63,8 +63,8 @@ function TaskRow({ task, projectName, isCurrentProject, onPause, onResume, onCan
           <span className={statusClass(task.status)}>{STATUS_LABELS[task.status] || task.status}</span>
         </div>
         <div className="task-row-meta">
-          <span className="task-kind">{KIND_LABELS[task.kind] || task.kind}</span>
-          {task.modelName && <span className="task-model">· {task.modelName}</span>}
+          <span className="task-kind" title="任务类型">{KIND_LABELS[task.kind] || task.kind}</span>
+          {task.modelName && <span className="task-model" title="使用的 LLM 模型">· {task.modelName}</span>}
         </div>
         {(task.chunkSize || task.concurrency || task.initialConcurrency) && (
           <div className="task-params">
@@ -149,7 +149,7 @@ function TaskRow({ task, projectName, isCurrentProject, onPause, onResume, onCan
           <button type="button" className="ghost-button" onClick={() => onRemove(task.id)}>删除</button>
         )}
         {(task.failedChunks?.length > 0 && (task.status === 'running' || task.status === 'paused' || task.status === 'failed' || task.status === 'interrupted')) && (
-          <button type="button" className="ghost-button" onClick={() => { onRetryFailed(task.id); setExpanded(false); }}>续跑失败切片</button>
+          <button type="button" className="ghost-button" onClick={() => { onRetryFailed(task.id); setExpanded(false); }} title="只重跑失败的切片，成功的不动">重试失败</button>
         )}
         {showFailedToggle && (
           <button
@@ -158,7 +158,7 @@ function TaskRow({ task, projectName, isCurrentProject, onPause, onResume, onCan
             onClick={() => setExpanded((v) => !v)}
             aria-expanded={expanded}
           >
-            {expanded ? '收起失败切片' : `查看失败切片（${failedChunks.length}）`}
+            {expanded ? '收起失败详情' : `查看失败（${failedChunks.length}）`}
           </button>
         )}
       </div>
