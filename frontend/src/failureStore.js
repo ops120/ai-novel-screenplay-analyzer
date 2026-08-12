@@ -4,42 +4,24 @@
 // key='storymap_analyze_failures', TTL 7 天。
 //
 // 现在：
-//   - 全部走 fetch + 本地 FastAPI（/api/projects/{pid}/failure），无 localStorage 依赖。
+//   - 全部走 platformApi（httpClient），无 localStorage 依赖。
 //   - saveFailure 走 PUT（upsert），getFailure 走 GET，clearFailure 走 DELETE（幂等）。
 //   - 返回值统一 Promise；HTTP 错误抛错让调用方知晓。
 //   - listFailures 不再提供（历史仅测试用，无调用方）。
 //
-// 老 localStorage 数据不再迁移，作废——后端返回 404 时视为「无失败记录」。
+// v29: migrated to use platformApi (httpClient) for all requests.
 
-import { API_BASE } from './config.js';
+import { request as apiRequest } from './platformApi.js';
 
-function endpoint(projectId) {
+function endpointPath(projectId) {
   const pid = encodeURIComponent(String(projectId ?? ''));
-  return `${API_BASE}/projects/${pid}/failure`;
-}
-
-async function readJsonOrThrow(res) {
-  if (!res.ok) {
-    let detail = '';
-    try {
-      detail = JSON.stringify(await res.json());
-    } catch {
-      // 忽略：404 detail 不一定有 body
-    }
-    throw new Error(`HTTP ${res.status} ${res.statusText || ''} ${detail}`.trim());
-  }
-  return res.json();
+  return `/projects/${pid}/failure`;
 }
 
 /**
  * 保存失败切片记录（upsert）。
  * @param {string} projectId
  * @param {object} payload
- *   - chunkSize: number
- *   - totalChunks: number
- *   - chunks: Array<{chunkIndex, message, status?}>
- *   - chapterFrom: string
- *   - chapterTo: string
  * @returns {Promise<object>} 后端响应
  */
 export async function saveFailure(projectId, payload) {
@@ -51,23 +33,24 @@ export async function saveFailure(projectId, payload) {
     chapterFrom: payload.chapterFrom || '',
     chapterTo: payload.chapterTo || '',
   };
-  const res = await fetch(endpoint(projectId), {
+  return apiRequest(endpointPath(projectId), {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  return readJsonOrThrow(res);
 }
 
 /**
- * 读失败记录。无记录时返回 null（与历史 localStorage 版兼容：调用方习惯 null 当作「无」）。
+ * 读失败记录。无记录时返回 null。
  * @returns {Promise<object|null>}
  */
 export async function getFailure(projectId) {
   if (!projectId) return null;
-  const res = await fetch(endpoint(projectId));
-  if (res.status === 404) return null;
-  return readJsonOrThrow(res);
+  try {
+    return await apiRequest(endpointPath(projectId));
+  } catch (e) {
+    if (e && e.status === 404) return null;
+    throw e;
+  }
 }
 
 /**
@@ -76,10 +59,12 @@ export async function getFailure(projectId) {
  */
 export async function clearFailure(projectId) {
   if (!projectId) return;
-  const res = await fetch(endpoint(projectId), { method: 'DELETE' });
-  if (res.status === 404) {
-    // 项目不存在：视为幂等成功（与原 localStorage 行为一致——不存在就是清掉了）。
-    return { status: 'success', projectId, deleted: true };
+  try {
+    return await apiRequest(endpointPath(projectId), { method: 'DELETE' });
+  } catch (e) {
+    if (e && e.status === 404) {
+      return { status: 'success', projectId, deleted: true };
+    }
+    throw e;
   }
-  return readJsonOrThrow(res);
 }

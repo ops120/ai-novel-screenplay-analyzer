@@ -128,7 +128,7 @@ test('invalid JSON project response becomes a readable load error', async () => 
 test('deleting the current project clears its load error', async () => {
   resetStore({ currentProjectId: 12, projectError: 'load failed' });
   globalThis.fetch = async (url) => url.endsWith('/projects/12')
-    ? { ok: true }
+    ? { ok: true, json: async () => ({}) }
     : { ok: true, json: async () => [] };
 
   await useStore.getState().deleteProject(12);
@@ -228,7 +228,7 @@ test('deleting the current project invalidates its in-flight load', async () => 
   const projectData = deferred();
   globalThis.fetch = async (url, options = {}) => {
     if (url.endsWith('/projects/25/data')) return projectData.promise;
-    if (url.endsWith('/projects/25') && options.method === 'DELETE') return { ok: true };
+    if (url.endsWith('/projects/25') && options.method === 'DELETE') return { ok: true, json: async () => ({}) };
     if (url.endsWith('/projects')) return { ok: true, json: async () => [] };
     throw new Error(`Unexpected fetch: ${url}`);
   };
