@@ -64,8 +64,9 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
-from repositories import sources as sources_repo
-from api_v1.router import api_v1_router
+from repositories import events as event_repo
+from api_v1.router import router as api_v1_router
+from services.result_service import emit_result_published
 
 app = FastAPI()
 app.include_router(api_v1_router)
@@ -107,24 +108,16 @@ def _maybe_add_cors_headers(response: JSONResponse, request: Request) -> JSONRes
     return response
 
 
-STORYMAP_MAX_SOURCE_BYTES = int(os.environ.get("STORYMAP_MAX_SOURCE_BYTES", str(20 * 1024 * 1024)))
-
-
 def _body_size_limit_for(request: Request) -> int:
     """按 URL + method 计算请求体上限。
 
     专用 PUT /api/task-progress/{id} 给 64MB（写原文断点），其它端点保持 10MB。
-    POST /api/v1/sources/{id}/versions 走 STORYMAP_MAX_SOURCE_BYTES（默认 20MB）。
     单独的 URL 前缀匹配避免误伤：仅该路径的 PUT 走大通道，POST/DELETE 仍走 10MB。
     """
     if (request.method == "PUT"
             and (request.url.path.startswith("/api/task-progress/")
                  or request.url.path.endswith("/text"))):
         return SPECIAL_LARGE_PUT_LIMIT_BYTES
-    if (request.method == "POST"
-            and "/versions" in request.url.path
-            and request.url.path.startswith("/api/v1/sources/")):
-        return STORYMAP_MAX_SOURCE_BYTES
     return MAX_BODY_BYTES
 
 
@@ -281,12 +274,6 @@ def init_db():
             ("ALTER TABLE edges ADD COLUMN occurrence INTEGER NOT NULL DEFAULT 1", 'edges.occurrence'),
             # v26：旧库（v25 之前）没有 description 列；给已存在的 projects 表加列。
             ("ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT ''", 'projects.description'),
-            # Task 6: platform columns for soft-archive and optimistic locking.
-            ("ALTER TABLE projects ADD COLUMN external_ref TEXT", 'projects.external_ref'),
-            ("ALTER TABLE projects ADD COLUMN archived_at TEXT", 'projects.archived_at'),
-            ("ALTER TABLE projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0", 'projects.revision'),
-            ("ALTER TABLE projects ADD COLUMN created_at TEXT NOT NULL DEFAULT ''", 'projects.created_at'),
-            ("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''", 'projects.updated_at'),
         ]:
             try:
                 conn.execute(ddl)
@@ -338,8 +325,8 @@ def init_db():
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
 
-        # Task 7: immutable source versions and chapter boundaries.
-        sources_repo.init_sources_schema(conn)
+        # Task 13: durable platform events.
+        event_repo.init_events_schema(conn)
 
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
@@ -352,11 +339,6 @@ def init_db():
             UNIQUE (project_id, alias_label)
         )''')
 
-        # Task 6: conditional unique index on external_ref (NULLs allowed to repeat).
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_external_ref "
-            "ON projects(external_ref) WHERE external_ref IS NOT NULL"
-        )
 
         # ---------- v9.1-Fix-2：启动自检（PRAGMA 实际值，不是「我们设过了」） ----------
         journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -401,10 +383,6 @@ try:
     task_engine.mark_stale_tasks_interrupted()
 except Exception as _e:
     print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
-
-# Task 6: mount v1 router
-from api_v1.router import v1_router
-app.include_router(v1_router, prefix="/api/v1")
 
 
 # ==================== 通用 ID 生成 ====================
@@ -927,7 +905,6 @@ def list_projs():
     try:
         # 项目库卡片需要与项目详情中的可见图谱保持一致：边的统计排除
         # source/target 不存在的孤立边，避免列表数字与详情数字不一致。
-        # Task 6: filter out soft-archived projects from the default list.
         rows = conn.execute("""
             SELECT
                 p.*,
@@ -955,7 +932,6 @@ def list_projs():
                     0
                 ) AS lastUpdateAt
             FROM projects p
-            WHERE p.archived_at IS NULL
         """).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -996,26 +972,17 @@ def add_proj(p: ProjectIn):
 
 @app.delete("/api/projects/{pid}")
 def delete_proj(pid: str):
-    """Task 6: soft-archive instead of physical delete.
-    Returns the original success shape for backward compatibility.
-    Does NOT physically delete nodes, edges, or project_text.
-    """
-    from services import project_service as _ps
-    # v27: cancel running engine tasks first.
+    """删除项目及其所有数据。Fix-3：兼容旧 hex ID 与新 22 字符 ID。"""
+    # v27: cancel running engine tasks first; FK CASCADE will clean tasks rows.
     try:
         task_engine.cancel_tasks_for_project(pid)
     except Exception as _e:
         print(f"warn: cancel_tasks_for_project({pid}) failed: {_e}", flush=True)
     conn = get_db()
     try:
-        existing = _ps.get_project(conn, pid)
-        if not existing:
-            # Keep legacy behavior: physical delete was idempotent
-            return {"status": "success"}
-        if existing.get("archived_at"):
-            # Already archived
-            return {"status": "success"}
-        _ps.soft_archive_project(conn, pid)
+        conn.execute("DELETE FROM projects WHERE id=?", (pid,))
+        conn.execute("DELETE FROM nodes WHERE project_id=?", (pid,))
+        conn.execute("DELETE FROM edges WHERE project_id=?", (pid,))
         conn.commit()
     finally:
         conn.close()
@@ -1027,9 +994,7 @@ def rename_proj(pid: str, p: ProjectIn):
     """更新项目。Fix-3：兼容两种 ID 格式。
     v20.2：name 重名检查保留（排除自身），命中返回 409。
     v26：name 为空字符串时保持原值（不触发重名检查）；description 始终按调用方传入值更新。
-    Task 6: delegates to project_service (fetches current revision for optimistic lock).
     """
-    from services import project_service as _ps
     name = (p.name or '').strip()
     description = p.description or ""
     conn = get_db()
@@ -1044,21 +1009,17 @@ def rename_proj(pid: str, p: ProjectIn):
                     status_code=409,
                     detail={"error": "duplicate_name", "name": name, "existing_id": existing["id"]},
                 )
-        # Fetch current revision for optimistic lock
-        current = _ps.get_project(conn, pid)
-        if not current:
-            raise HTTPException(status_code=404, detail={"error": "project_not_found"})
-        if current.get("archived_at"):
-            raise HTTPException(status_code=410, detail={"error": "project_archived"})
-        # name 为空 → 仅更新 description
-        updated = _ps.update_project(
-            conn, pid,
-            current_revision=current["revision"],
-            name=name if name else None,
-            description=description,
-        )
-        if not updated:
-            raise HTTPException(status_code=409, detail={"error": "revision_conflict"})
+        # 命名列更新；name 为空 → 仅更新 description
+        if name:
+            conn.execute(
+                "UPDATE projects SET name=?, description=? WHERE id=?",
+                (name, description, pid),
+            )
+        else:
+            conn.execute(
+                "UPDATE projects SET description=? WHERE id=?",
+                (description, pid),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -1104,11 +1065,7 @@ def put_project_text(pid: str, body: ProjectTextIn):
     - 64MB 字节上限（与 task-progress 通道一致；中文 UTF-8 ≈ 2200w 字符）
     - 若项目不存在 → 404（FK 不会静默吃掉，由路由显式校验）
     - 重复 PUT：覆盖式 UPSERT
-    - Task 7: also appends a source version (dedup by content hash).
     """
-    from services.source_service import create_version, _normalize_crlf
-    from repositories.sources import list_sources_for_project, insert_source as _insert_src
-
     conn = get_db()
     try:
         exists = conn.execute(
@@ -1129,19 +1086,6 @@ def put_project_text(pid: str, body: ProjectTextIn):
                 chars=excluded.chars,
                 updated_at=excluded.updated_at
         ''', (pid, body.text, body.encoding or "utf-8", chars, int(time.time() * 1000)))
-
-        # Task 7: append source version for backward compatibility.
-        # Find or create a default source for this project.
-        sources = list_sources_for_project(conn, pid)
-        if sources:
-            source_id = sources[0]["id"]
-        else:
-            import secrets as _secrets
-            source_id = f"src_{_secrets.token_urlsafe(12)}"
-            _insert_src(conn, source_id, pid, "default", int(time.time() * 1000))
-
-        create_version(conn, source_id, body.text)
-
         conn.commit()
     finally:
         conn.close()
@@ -1366,13 +1310,11 @@ def delete_project_failure(pid: str):
 def get_project_chapters(pid: str):
     """v26.4：返回项目的章节范围（用于前端章节选择器）。
 
-    Task 7: reads from latest source version boundaries first, falls back to project_text.
+    - 加载 project_text，按 Python 移植的章节识别扫描。
     - 返回 { status, projectId, ranges: [{chapter, start}], count }。
     - 项目不存在 → 404。
     - 项目无原文 → 200 但 ranges=[]（不报错，让前端兜底）。
     """
-    from services.chapter_service import get_boundaries_for_project
-
     conn = get_db()
     try:
         exists = conn.execute(
@@ -1383,21 +1325,6 @@ def get_project_chapters(pid: str):
                 "status": "error", "error": "project_not_found",
                 "message": f"项目 {pid!r} 不存在",
             })
-
-        # Task 7: try source version boundaries first
-        boundaries = get_boundaries_for_project(conn, pid)
-        if boundaries:
-            # Convert to old format {chapter, start} for backward compat
-            ranges = [{"chapter": b["chapter"], "start": b["start_offset"]}
-                      for b in boundaries]
-            return {
-                "status": "success",
-                "projectId": pid,
-                "ranges": ranges,
-                "count": len(ranges),
-            }
-
-        # Fallback to project_text
         row = conn.execute(
             "SELECT text FROM project_text WHERE project_id=?", (pid,)
         ).fetchone()
@@ -1837,6 +1764,17 @@ async def analyze(pid: str, req: AnalyzeRequest):
                 )
 
         conn.commit()
+
+        # Task 13: emit result_set.published event (index-only, no body/evidence).
+        try:
+            emit_result_published(
+                conn, pid, task_id=None,
+                node_count=len(data.nodes), edge_count=len(data.edges),
+            )
+            conn.commit()
+        except Exception:
+            pass  # event emission must not break the main flow
+
         return {"status": "success", "nodes": len(data.nodes), "edges": len(data.edges)}
     except HTTPException:
         raise
