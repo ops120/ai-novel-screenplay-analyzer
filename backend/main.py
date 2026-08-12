@@ -64,8 +64,13 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
+import operation_runner
 
 app = FastAPI()
+
+# ---------- Task 15: include transfer / maintenance routers ----------
+from api_v1.router import router as api_v1_router  # noqa: E402
+app.include_router(api_v1_router)
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -109,7 +114,12 @@ def _body_size_limit_for(request: Request) -> int:
 
     专用 PUT /api/task-progress/{id} 给 64MB（写原文断点），其它端点保持 10MB。
     单独的 URL 前缀匹配避免误伤：仅该路径的 PUT 走大通道，POST/DELETE 仍走 10MB。
+
+    Task 15: upload PATCH 使用 request.stream() 流式读取，不在中间件中缓存整块。
+    返回 -1 表示跳过 body size 检查。
     """
+    if request.method == "PATCH" and request.url.path.startswith("/api/uploads/"):
+        return -1  # skip body size check; upload handler streams body
     if (request.method == "PUT"
             and (request.url.path.startswith("/api/task-progress/")
                  or request.url.path.endswith("/text"))):
@@ -126,9 +136,14 @@ async def limit_body_size(request: Request, call_next):
     下游 handler 再次 request.body() 直接拿缓存，不会有双读开销。
 
     v25-fix：上限按 URL 路径动态决定（专用 PUT 给 64MB）。其余端点保持 10MB。
+
+    Task 15: upload PATCH 使用 request.stream()，limit=-1 时跳过 body 缓存。
     """
-    body = await request.body()
     limit = _body_size_limit_for(request)
+    if limit < 0:
+        # Stream-based endpoint (upload PATCH) -- skip body buffering.
+        return await call_next(request)
+    body = await request.body()
     if len(body) > limit:
         return _maybe_add_cors_headers(JSONResponse(
             status_code=413,
@@ -321,6 +336,9 @@ def init_db():
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
 
+        # Task 15: operation_jobs table for import/export/backup/restore/purge.
+        operation_runner.init_operation_schema(conn)
+
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
             id TEXT PRIMARY KEY,
@@ -376,6 +394,12 @@ try:
     task_engine.mark_stale_tasks_interrupted()
 except Exception as _e:
     print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
+
+# Task 15: on boot, mark stale operation jobs as interrupted.
+try:
+    operation_runner.mark_stale_jobs_interrupted()
+except Exception as _e:
+    print(f"warn: operation_runner mark_stale_jobs_interrupted failed: {_e}", flush=True)
 
 
 # ==================== 通用 ID 生成 ====================
