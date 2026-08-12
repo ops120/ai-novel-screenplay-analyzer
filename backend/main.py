@@ -54,44 +54,18 @@ v9.1 稳定性 hotfix（v9 实测：_lookup_llm_model 间歇抛 "no such table: 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel, Field, ConfigDict, AliasChoices, ValidationError, field_validator
 from openai import OpenAI
 from typing import Optional, List, Any
 import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
-
-from api_v1.router import v1_router
 
 # v25-fix：大文本进度断点改用本地持久化（替换浏览器 localStorage 5MB 配额）。
 # 需要写入原始文本（999 测试约 15MB，未来长卷可达 30MB+），所以 PUT /api/task-progress/{id}
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
-import analysis_core
 
-# Task 2: delegate connection creation to db.py
-try:
-    from backend import db as db_helper
-except ImportError:
-    import db as db_helper
-
-app = FastAPI(openapi_url=None)
-
-# ---------- v1 platform protocol (Task 4) ----------
-# Register openapi.json BEFORE including the router so the catch-all does not shadow it.
-
-
-@app.get("/api/v1/openapi.json", include_in_schema=False)
-def v1_openapi():
-    """Filtered OpenAPI schema — only v1 routes."""
-    return get_openapi(
-        title="AI Novel Analyzer — v1 Platform API",
-        version="1.0.0",
-        routes=v1_router.routes,
-    )
-
-
-app.include_router(v1_router, prefix="/api/v1")
+app = FastAPI()
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -164,27 +138,6 @@ async def limit_body_size(request: Request, call_next):
     return await call_next(request)
 
 
-# ---------- Task 4: X-Request-Id middleware for all /api/v1/* responses ----------
-import uuid as _uuid
-
-
-@app.middleware("http")
-async def v1_request_id_middleware(request: Request, call_next):
-    """Ensure every /api/v1/* response carries an X-Request-Id header.
-
-    If the client sent X-Request-Id, echo it back; otherwise generate one.
-    This catches responses produced by FastAPI itself (e.g. 422 validation)
-    that bypass our per-endpoint handlers.
-    """
-    if not request.url.path.startswith("/api/v1/"):
-        return await call_next(request)
-    rid = request.headers.get("x-request-id") or _uuid.uuid4().hex
-    response = await call_next(request)
-    if "x-request-id" not in response.headers:
-        response.headers["X-Request-Id"] = rid
-    return response
-
-
 # v9.1-Fix-0：导入期就固化成绝对路径。
 # 原来是相对路径，sqlite3.connect() 每次都相对「当时的 CWD」解析——CWD 一变（或库文件
 # 被移走），connect() 不报错，而是**静默新建一个空库**，随后所有查询都是
@@ -215,9 +168,21 @@ def _connect():
     """建立一条配置好的连接。不做 schema 检查——init_db() 用它，避免与 get_db() 递归。
 
     ⚠️ isolation_level=None 是 v6 Fix-6（FK 真正生效）的前提，不要删。
-    Task 2：PRAGMA 设置委托给 db_helper.get_connection()，统一管理。
     """
-    return db_helper.get_connection(DB_FILE)
+    conn = sqlite3.connect(DB_FILE, isolation_level=None, timeout=DB_TIMEOUT)
+    conn.row_factory = sqlite3.Row
+    # 顺序有讲究：busy_timeout 必须先设，否则下面的 journal_mode 在有并发写时
+    # 会立刻 SQLITE_BUSY 而不是等待。
+    conn.execute(f"PRAGMA busy_timeout = {int(DB_TIMEOUT * 1000)}")
+    # SQLite 的 foreign_keys 是 per-connection 设置，必须每次新连接都显式打开。
+    conn.execute("PRAGMA foreign_keys = ON")
+    # journal_mode 是持久化设置（写在库 header 里），正常情况下这里是一次确认性读写。
+    # 但若库文件刚被重建过，这一句能把它拉回 WAL。拿不到锁时不应让整条连接失败。
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.OperationalError as e:
+        print(f"⚠️ v9.1-Fix-1：连接期设置 journal_mode=WAL 失败（忽略）: {e}", flush=True)
+    return conn
 
 
 def get_db():
@@ -305,6 +270,12 @@ def init_db():
             ("ALTER TABLE edges ADD COLUMN occurrence INTEGER NOT NULL DEFAULT 1", 'edges.occurrence'),
             # v26：旧库（v25 之前）没有 description 列；给已存在的 projects 表加列。
             ("ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT ''", 'projects.description'),
+            # Task 6: platform columns for soft-archive and optimistic locking.
+            ("ALTER TABLE projects ADD COLUMN external_ref TEXT", 'projects.external_ref'),
+            ("ALTER TABLE projects ADD COLUMN archived_at TEXT", 'projects.archived_at'),
+            ("ALTER TABLE projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0", 'projects.revision'),
+            ("ALTER TABLE projects ADD COLUMN created_at TEXT NOT NULL DEFAULT ''", 'projects.created_at'),
+            ("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''", 'projects.updated_at'),
         ]:
             try:
                 conn.execute(ddl)
@@ -367,12 +338,11 @@ def init_db():
             UNIQUE (project_id, alias_label)
         )''')
 
-        # Task 5: client auth and idempotency tables.
-        from repositories.clients import init_clients_schema
-        from repositories.idempotency import init_idempotency_schema
-        init_clients_schema(conn)
-        init_idempotency_schema(conn)
-
+        # Task 6: conditional unique index on external_ref (NULLs allowed to repeat).
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_external_ref "
+            "ON projects(external_ref) WHERE external_ref IS NOT NULL"
+        )
 
         # ---------- v9.1-Fix-2：启动自检（PRAGMA 实际值，不是「我们设过了」） ----------
         journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -417,6 +387,10 @@ try:
     task_engine.mark_stale_tasks_interrupted()
 except Exception as _e:
     print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
+
+# Task 6: mount v1 router
+from api_v1.router import v1_router
+app.include_router(v1_router, prefix="/api/v1")
 
 
 # ==================== 通用 ID 生成 ====================
@@ -648,25 +622,74 @@ def _call_llm(llm_model_id: str, system_prompt: str, text: str) -> str:
 def _parse_analyze_payload(raw: str) -> AnalyzeResponse:
     r"""提取 LLM 响应中的第一个合法 JSON 对象，必须过 Pydantic schema。
 
-    Delegates to analysis_core.parse_analyze_payload for the pure parsing logic,
-    then converts the DTOs to Pydantic models for DB write path compatibility.
+    v10.2 修复：原 regex `\{.*\}` 是贪婪匹配，遇到 <think>...</think>
+    思考块或尾随说明文字时会吞掉全部内容，导致 json.loads 报 "Extra data"。
+    改用 json.JSONDecoder().raw_decode() —— 原生理解 JSON 语法（含嵌套花括号），
+    返回 (value, end_pos) 元组，自动跳过前缀空白。
+
+    v14-Fix-5：宽容降级。当整块响应中只有个别 node/edge 字段缺失（如边缺
+    target/source）时，整体 Validate 会让整个切片失败并浪费已消耗的 token。
+    改为：先尝试整体校验；失败时进入逐项降级，仅丢弃不合法节点/边，保留
+    其余已合法部分；只有在 nodes 与 edges 全部降级为空时才报错。
     """
-    dto = analysis_core.parse_analyze_payload(raw)
-    return AnalyzeResponse(
-        nodes=[AnalyzeNode(id=n.id, label=n.label, sect=n.sect, chapter=n.chapter) for n in dto.nodes],
-        edges=[AnalyzeEdge(source=e.source, target=e.target, label=e.label, chapter=e.chapter) for e in dto.edges],
-    )
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(raw):
+        # 跳过非 JSON 字符（思考块、说明文字等）
+        if raw[idx] == '{':
+            try:
+                data, _ = decoder.raw_decode(raw[idx:])
+            except json.JSONDecodeError:
+                idx += 1
+                continue
+            if not isinstance(data, dict):
+                idx += 1
+                continue
+            try:
+                return AnalyzeResponse.model_validate(data)
+            except ValidationError:
+                # 整体校验失败：进入逐项降级，丢弃不合法 node/edge
+                kept_nodes, kept_edges, total = _salvage_partial_response(data)
+                if total == 0:
+                    # 整块响应根本没有 nodes/edges 字段可救，向上抛错让重试
+                    raise
+                if not kept_nodes and not kept_edges:
+                    raise
+                return AnalyzeResponse(nodes=kept_nodes, edges=kept_edges)
+        idx += 1
+    raise ValueError("响应中未找到 JSON 对象")
 
 
 def _salvage_partial_response(data: dict) -> tuple[list, list, int]:
     """v14-Fix-5：逐项校验 nodes/edges，跳过不合法项。
 
-    Delegates to analysis_core.salvage_partial_response, then converts to Pydantic models.
+    返回 (合法 nodes, 合法 edges, 总节点+总边数)。
+    若总数为 0 或合法项为 0，调用方会继续向上抛错。
     """
-    kept_n, kept_e, total = analysis_core.salvage_partial_response(data)
-    nodes = [AnalyzeNode.model_validate(n) for n in kept_n]
-    edges = [AnalyzeEdge.model_validate(e) for e in kept_e]
-    return nodes, edges, total
+    nodes_field = data.get("nodes") if isinstance(data, dict) else None
+    edges_field = data.get("edges") if isinstance(data, dict) else None
+    nodes_list = nodes_field if isinstance(nodes_field, list) else []
+    edges_list = edges_field if isinstance(edges_field, list) else []
+
+    kept_nodes: list = []
+    for item in nodes_list:
+        if not isinstance(item, dict):
+            continue
+        try:
+            kept_nodes.append(AnalyzeNode.model_validate(item))
+        except ValidationError:
+            continue
+
+    kept_edges: list = []
+    for item in edges_list:
+        if not isinstance(item, dict):
+            continue
+        try:
+            kept_edges.append(AnalyzeEdge.model_validate(item))
+        except ValidationError:
+            continue
+
+    return kept_nodes, kept_edges, len(nodes_list) + len(edges_list)
 
 
 async def _analyze_with_llm(req: AnalyzeRequest) -> AnalyzeResponse:
@@ -746,30 +769,116 @@ def _load_project_text(pid: str) -> str:
 
 _ZH_NUM = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
 
+_CHAPTER_PATTERNS = [
+    r"^[^\n]{0,30}?第([零〇一二三四五六七八九十百千]+)章[ 　 ]*([^\n\r]{0,30})",
+    r"^[^\n]{0,30}?第([零〇一二三四五六七八九十百千]+)回[ 　 ]*([^\n\r]{0,30})",
+    r"^[^\n]{0,30}?(序章|序言)[ 　 ]*([^\n\r]{0,30})?",
+    r"^[^\n]{0,30}?序[ 　 ]*([^\n\r]{0,30})?",
+    r"^[^\n]{0,30}?(楔子|引子|终章)[ 　 ]*([^\n\r]{0,30})?",
+]
+
 
 def _normalize_num(zh):
     """JS normalizeNum：第零章/〇 章 → 第一章（防 LLM 误读）。"""
-    return analysis_core.normalize_num(zh)
+    if not zh:
+        return zh
+    if zh in ("零", "〇"):
+        return "一"
+    return zh
 
 
 def _format_chapter(match_text, group1, group2):
-    """v26.4：与 JS chapterSplitter 保持一致。"""
-    return analysis_core.format_chapter(match_text, group1, group2)
+    """v26.4：与 JS chapterSplitter 保持一致。
+    第N章/回 可能带《》目录 前缀，所以不再依赖 match_text 的开头位置，
+    而是用正则重抓「第+数字+章/回」位置，再切片出标题。
+    """
+    import re as _re
+    m = _re.search(r"第([零〇一二三四五六七八九十百千]+)([章回])", match_text)
+    if m:
+        num = _normalize_num(m.group(1))
+        tag = m.group(2)
+        title = match_text[m.end():].strip()
+        return f"第{num}{tag} {title}" if title else f"第{num}{tag}"
+    # 序/序章/序言：从去前缀后的 body 判 tag
+    import re as _re2
+    body = _re2.sub(r"^[^\n]{0,30}?", "", match_text)
+    if body.startswith("序"):
+        if body.startswith(("序章", "序言")):
+            tag = body[:2]
+        else:
+            tag = "序"
+        title = body[len(tag):].strip()
+        return f"{tag} {title}" if title else tag
+    # 楔子/引子/终章 等
+    tag = body[:2]
+    title = (group1 or "").strip()
+    return f"{tag} {title}" if title else tag
 
 
 def _detect_chapter_ranges(text):
-    """JS detectChapterRanges 的 Python 移植。"""
-    return analysis_core.detect_chapter_ranges(text)
+    """JS detectChapterRanges 的 Python 移植。
+    返回 [{chapter, start}]，按 start 升序去重；空文本返 []。
+    """
+    if not isinstance(text, str) or not text:
+        return []
+    import re as _re
+    matches = []
+    for pattern in _CHAPTER_PATTERNS:
+        regex = _re.compile(pattern, _re.MULTILINE)
+        for m in regex.finditer(text):
+            chapter = _format_chapter(m.group(0), m.group(1), m.group(2) if m.lastindex and m.lastindex >= 2 else None)
+            chapter = _re.sub(r"\s+", " ", chapter).strip()
+            if not chapter:
+                continue
+            matches.append({"chapter": chapter, "start": m.start()})
+    if not matches:
+        return []
+    matches.sort(key=lambda x: x["start"])
+    dedup = []
+    for m in matches:
+        if not dedup or m["start"] > dedup[-1]["start"]:
+            dedup.append(m)
+    return dedup
 
 
 def _get_chapter_for_chunk(chunk_index, chunk_size, ranges):
-    """v26.4：与 JS getChapterForChunk 保持一致。"""
-    return analysis_core.get_chapter_for_chunk(chunk_index, chunk_size, ranges)
+    """v26.4：与 JS getChapterForChunk 保持一致。
+    chunkStart = chunk_index * chunk_size（与 for-loop 100% 对齐）。
+    chunkStart 在第一个章节之前时（如文件头/前言），默认用第一章。
+    """
+    if not isinstance(chunk_index, int) or chunk_index < 0:
+        return ""
+    if not isinstance(chunk_size, int) or chunk_size <= 0:
+        return ""
+    if not ranges:
+        return ""
+    chunk_start = chunk_index * chunk_size
+    # v26.4：chunkStart < 第一个章节 start 时默认用第一章
+    if chunk_start < ranges[0]["start"]:
+        return ranges[0]["chapter"]
+    current = ""
+    for r in ranges:
+        if r["start"] <= chunk_start:
+            current = r["chapter"]
+        else:
+            break
+    return current
 
 
 def _compute_chunk_index_by_chapter(ranges, chunk_start, chapter_from, chapter_to):
-    """JS buildChunks 章节过滤。"""
-    return analysis_core.compute_chunk_index_by_chapter(ranges, chunk_start, chapter_from, chapter_to)
+    """JS buildChunks 章节过滤：chunk 起点所在章节序号在 [from, to] 内才保留。
+    chapter_from/to 为 0 或空表示不限。
+    返回章节序号（1 起，0 表示无章节）。
+    """
+    if not ranges:
+        return 0
+    chapter_idx = 0
+    for i, r in enumerate(ranges):
+        if r["start"] <= chunk_start:
+            chapter_idx = i + 1
+        else:
+            break
+    return chapter_idx
 
 
 class ProjectTextIn(BaseModel):
@@ -790,7 +899,9 @@ class ProjectTextOut(BaseModel):
 
 def _canonical_direction(source: str, target: str, label_of: dict):
     """按人物名字典序规范化边方向——A→B 和 B→A 落到同一条边。"""
-    return analysis_core.canonical_direction(source, target, label_of)
+    a = (label_of.get(source, source), source)
+    b = (label_of.get(target, target), target)
+    return (source, target) if a <= b else (target, source)
 
 
 # ==================== 项目接口 ====================
@@ -802,6 +913,7 @@ def list_projs():
     try:
         # 项目库卡片需要与项目详情中的可见图谱保持一致：边的统计排除
         # source/target 不存在的孤立边，避免列表数字与详情数字不一致。
+        # Task 6: filter out soft-archived projects from the default list.
         rows = conn.execute("""
             SELECT
                 p.*,
@@ -829,6 +941,7 @@ def list_projs():
                     0
                 ) AS lastUpdateAt
             FROM projects p
+            WHERE p.archived_at IS NULL
         """).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -869,17 +982,26 @@ def add_proj(p: ProjectIn):
 
 @app.delete("/api/projects/{pid}")
 def delete_proj(pid: str):
-    """删除项目及其所有数据。Fix-3：兼容旧 hex ID 与新 22 字符 ID。"""
-    # v27: cancel running engine tasks first; FK CASCADE will clean tasks rows.
+    """Task 6: soft-archive instead of physical delete.
+    Returns the original success shape for backward compatibility.
+    Does NOT physically delete nodes, edges, or project_text.
+    """
+    from services import project_service as _ps
+    # v27: cancel running engine tasks first.
     try:
         task_engine.cancel_tasks_for_project(pid)
     except Exception as _e:
         print(f"warn: cancel_tasks_for_project({pid}) failed: {_e}", flush=True)
     conn = get_db()
     try:
-        conn.execute("DELETE FROM projects WHERE id=?", (pid,))
-        conn.execute("DELETE FROM nodes WHERE project_id=?", (pid,))
-        conn.execute("DELETE FROM edges WHERE project_id=?", (pid,))
+        existing = _ps.get_project(conn, pid)
+        if not existing:
+            # Keep legacy behavior: physical delete was idempotent
+            return {"status": "success"}
+        if existing.get("archived_at"):
+            # Already archived
+            return {"status": "success"}
+        _ps.soft_archive_project(conn, pid)
         conn.commit()
     finally:
         conn.close()
@@ -891,7 +1013,9 @@ def rename_proj(pid: str, p: ProjectIn):
     """更新项目。Fix-3：兼容两种 ID 格式。
     v20.2：name 重名检查保留（排除自身），命中返回 409。
     v26：name 为空字符串时保持原值（不触发重名检查）；description 始终按调用方传入值更新。
+    Task 6: delegates to project_service (fetches current revision for optimistic lock).
     """
+    from services import project_service as _ps
     name = (p.name or '').strip()
     description = p.description or ""
     conn = get_db()
@@ -906,17 +1030,21 @@ def rename_proj(pid: str, p: ProjectIn):
                     status_code=409,
                     detail={"error": "duplicate_name", "name": name, "existing_id": existing["id"]},
                 )
-        # 命名列更新；name 为空 → 仅更新 description
-        if name:
-            conn.execute(
-                "UPDATE projects SET name=?, description=? WHERE id=?",
-                (name, description, pid),
-            )
-        else:
-            conn.execute(
-                "UPDATE projects SET description=? WHERE id=?",
-                (description, pid),
-            )
+        # Fetch current revision for optimistic lock
+        current = _ps.get_project(conn, pid)
+        if not current:
+            raise HTTPException(status_code=404, detail={"error": "project_not_found"})
+        if current.get("archived_at"):
+            raise HTTPException(status_code=410, detail={"error": "project_archived"})
+        # name 为空 → 仅更新 description
+        updated = _ps.update_project(
+            conn, pid,
+            current_revision=current["revision"],
+            name=name if name else None,
+            description=description,
+        )
+        if not updated:
+            raise HTTPException(status_code=409, detail={"error": "revision_conflict"})
         conn.commit()
     finally:
         conn.close()
@@ -2574,24 +2702,6 @@ def delete_task_endpoint(pid: str, tid: str):
     finally:
         conn.close()
     return {"status": "success", "taskId": tid}
-
-
-# ==================== v27: Inject dependencies into task_engine ====================
-# Must be called after all function definitions (_analyze_with_llm, _lookup_llm_model, etc.)
-# so that the references are valid.
-task_engine.configure(
-    get_db=get_db,
-    analyze_with_llm=_analyze_with_llm,
-    lookup_llm_model=_lookup_llm_model,
-    project_text_or_404=_project_text_or_404,
-    llm_request_timeout=LLM_REQUEST_TIMEOUT,
-)
-
-# v27: on boot, mark queued/running/paused tasks as interrupted.
-try:
-    task_engine.mark_stale_tasks_interrupted()
-except Exception as _e:
-    print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
 
 
 if __name__ == "__main__":
