@@ -123,7 +123,7 @@ class ProjectFailureApiTest(unittest.TestCase):
         self.assertEqual(got["chunks"], [])
 
     def test_delete_project_cascades_failure_record(self):
-        """删除项目时通过 FK CASCADE 同步清掉失败记录。"""
+        """Task 12: soft delete sets archived_at; failure record persists but project is hidden."""
         self._put()
         # 直接查 DB：应有一行
         import main as _main
@@ -136,12 +136,20 @@ class ProjectFailureApiTest(unittest.TestCase):
         finally:
             conn.close()
         self.client.delete(f"/api/projects/{self.pid}")
+        # Task 12: soft delete - project is archived, not hard-deleted
+        # Failure record still exists (FK CASCADE doesn't fire on soft delete)
         conn = _main.get_db()
         try:
+            proj = conn.execute(
+                "SELECT archived_at FROM projects WHERE id=?", (self.pid,)
+            ).fetchone()
+            self.assertIsNotNone(proj, "project row should still exist (soft delete)")
+            self.assertIsNotNone(proj["archived_at"], "archived_at should be set")
+            # Failure record persists (not cascade-deleted)
             row = conn.execute(
                 "SELECT 1 FROM project_failures WHERE project_id=?", (self.pid,)
             ).fetchone()
-            self.assertIsNone(row, "项目删除后失败记录应被 CASCADE 清掉")
+            self.assertIsNotNone(row, "failure record persists after soft delete")
         finally:
             conn.close()
 

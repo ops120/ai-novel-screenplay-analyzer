@@ -99,3 +99,32 @@ def update_progress(conn, project_id, last_completed):
 
 def delete_progress(conn, project_id):
     conn.execute('DELETE FROM analysis_progress WHERE project_id=?', (project_id,))
+
+
+# Task 12: read from analysis_jobs (platform state) when available
+
+def get_progress_from_jobs(conn, project_id):
+    """Task 12: read job progress from analysis_jobs table.
+    Returns dict matching old progress shape, or None if no job exists."""
+    row = conn.execute(
+        """SELECT * FROM analysis_jobs
+           WHERE project_id=?
+           ORDER BY created_at DESC LIMIT 1""",
+        (project_id,),
+    ).fetchone()
+    if not row:
+        return None
+    row = dict(row)
+    return {
+        "projectId": project_id,
+        "jobId": row["id"],
+        "status": row["status"],
+        "totalChunks": row["total_chunks"],
+        "completedChunks": row["completed_chunks"],
+        "modelId": row["model_id"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+        "startedAt": row.get("started_at"),
+        "finishedAt": row.get("finished_at"),
+        "errorMessage": row.get("error_message", ""),
+    }

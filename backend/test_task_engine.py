@@ -21,6 +21,12 @@ from unittest import mock
 
 def _make_project(client, name):
     res = client.post("/api/projects", json={"name": name})
+    if res.status_code == 409:
+        # Task 12: project with this name already exists (soft-deleted or leftover)
+        # Use a unique name instead
+        import time as _t
+        name = f"{name}-{int(_t.time() * 1000000) % 10000000}"
+        res = client.post("/api/projects", json={"name": name})
     assert res.status_code == 200, res.text
     return res.json()["id"]
 
