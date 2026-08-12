@@ -126,3 +126,4 @@ _ui_shot*.png
 
 # Superpowers brainstorming artifacts
 .superpowers/
+.claude/worktrees/
