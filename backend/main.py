@@ -65,8 +65,22 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 import progress_repository
 import task_engine
 import platform_service
+from api_v1.router import router as v1_router
+from fastapi.openapi.utils import get_openapi
 
-app = FastAPI()
+app = FastAPI(openapi_url=None)
+
+# ---------- v1 platform protocol ----------
+@app.get("/api/v1/openapi.json", include_in_schema=False)
+def v1_openapi():
+    """Filtered OpenAPI schema — only v1 routes."""
+    return get_openapi(
+        title="AI Novel Analyzer — v1 Platform API",
+        version="1.0.0",
+        routes=v1_router.routes,
+    )
+
+app.include_router(v1_router, prefix="/api/v1")
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。

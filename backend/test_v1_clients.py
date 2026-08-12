@@ -20,7 +20,7 @@ import unittest
 
 
 class ClientAuthTest(unittest.TestCase):
-    """End-to-end tests for the /api/clients/* routes."""
+    """End-to-end tests for the /api/v1/clients/* routes."""
 
     @classmethod
     def setUpClass(cls):
@@ -51,12 +51,12 @@ class ClientAuthTest(unittest.TestCase):
         from fastapi.testclient import TestClient
         import main
         _tc = TestClient(main.app)
-        res = _tc.post("/api/clients/pairing-codes", json={
+        res = _tc.post("/api/v1/clients/pairing-codes", json={
             "name": "test-admin", "scopes": ["admin"], "mode": "external",
         })
         assert res.status_code == 200, f"bootstrap pairing code failed: {res.text}"
         code = res.json()["pairing_code"]
-        res2 = _tc.post("/api/clients/pair", json={"pairing_code": code})
+        res2 = _tc.post("/api/v1/clients/pair", json={"pairing_code": code})
         assert res2.status_code == 200, f"bootstrap pair failed: {res2.text}"
         cls._admin_token = res2.json()["token"]
         cls._admin_id = res2.json()["client_id"]
@@ -88,14 +88,14 @@ class ClientAuthTest(unittest.TestCase):
         if scopes is None:
             scopes = ["admin"]
         res = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json={"name": name, "scopes": scopes, "mode": mode},
             headers=self._auth_header(self._admin_token),
         )
         self.assertEqual(res.status_code, 200, res.text)
         code = res.json()["pairing_code"]
 
-        res2 = self.client.post("/api/clients/pair", json={"pairing_code": code})
+        res2 = self.client.post("/api/v1/clients/pair", json={"pairing_code": code})
         self.assertEqual(res2.status_code, 200, res2.text)
         data = res2.json()
         return data["client_id"], data["token"]
@@ -107,7 +107,7 @@ class ClientAuthTest(unittest.TestCase):
 
     def test_no_token_returns_401(self):
         """Accessing a protected endpoint without any credential yields 401."""
-        res = self.client.delete("/api/clients/nonexistent")
+        res = self.client.delete("/api/v1/clients/nonexistent")
         self.assertEqual(res.status_code, 401, res.text)
         self.assertEqual(res.json()["detail"]["error"], "missing_token")
 
@@ -116,7 +116,7 @@ class ClientAuthTest(unittest.TestCase):
     def test_wrong_token_returns_401(self):
         """A fabricated token that does not match any stored hash yields 401."""
         res = self.client.delete(
-            "/api/clients/nonexistent",
+            "/api/v1/clients/nonexistent",
             headers=self._auth_header("totally-bogus-token-12345"),
         )
         self.assertEqual(res.status_code, 401, res.text)
@@ -133,7 +133,7 @@ class ClientAuthTest(unittest.TestCase):
 
         # The reader should get 403 on the list endpoint (requires admin).
         res = self.client.get(
-            "/api/clients",
+            "/api/v1/clients",
             headers=self._auth_header(reader_token),
         )
         self.assertEqual(res.status_code, 403, res.text)
@@ -147,14 +147,14 @@ class ClientAuthTest(unittest.TestCase):
 
         # Revoke the victim via the admin.
         res = self.client.delete(
-            f"/api/clients/{victim_id}",
+            f"/api/v1/clients/{victim_id}",
             headers=self._auth_header(self._admin_token),
         )
         self.assertEqual(res.status_code, 200, res.text)
 
         # The revoked token should now yield 401.
         res2 = self.client.get(
-            "/api/clients",
+            "/api/v1/clients",
             headers=self._auth_header(victim_token),
         )
         self.assertEqual(res2.status_code, 401, res2.text)
@@ -183,7 +183,7 @@ class ClientAuthTest(unittest.TestCase):
         finally:
             conn.close()
 
-        res = self.client.post("/api/clients/pair", json={"pairing_code": raw_code})
+        res = self.client.post("/api/v1/clients/pair", json={"pairing_code": raw_code})
         self.assertEqual(res.status_code, 422, res.text)
         self.assertEqual(res.json()["detail"]["error"], "code_expired")
 
@@ -192,7 +192,7 @@ class ClientAuthTest(unittest.TestCase):
     def test_pairing_code_single_use(self):
         """A pairing code can only be used once."""
         res = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json={"name": "one-shot", "scopes": ["projects:read"], "mode": "external"},
             headers=self._auth_header(self._admin_token),
         )
@@ -200,11 +200,11 @@ class ClientAuthTest(unittest.TestCase):
         code = res.json()["pairing_code"]
 
         # First use succeeds.
-        res2 = self.client.post("/api/clients/pair", json={"pairing_code": code})
+        res2 = self.client.post("/api/v1/clients/pair", json={"pairing_code": code})
         self.assertEqual(res2.status_code, 200, res2.text)
 
         # Second use fails.
-        res3 = self.client.post("/api/clients/pair", json={"pairing_code": code})
+        res3 = self.client.post("/api/v1/clients/pair", json={"pairing_code": code})
         self.assertEqual(res3.status_code, 422, res3.text)
         self.assertEqual(res3.json()["detail"]["error"], "code_used")
 
@@ -215,7 +215,7 @@ class ClientAuthTest(unittest.TestCase):
         headers = self._auth_header(self._admin_token)
         for i in range(5):
             res = self.client.post(
-                "/api/clients/pairing-codes",
+                "/api/v1/clients/pairing-codes",
                 json={"name": f"rate-{i}", "scopes": ["projects:read"], "mode": "external"},
                 headers=headers,
             )
@@ -223,7 +223,7 @@ class ClientAuthTest(unittest.TestCase):
 
         # The 6th should be rate-limited.
         res6 = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json={"name": "rate-overflow", "scopes": ["projects:read"], "mode": "external"},
             headers=headers,
         )
@@ -239,7 +239,7 @@ class ClientAuthTest(unittest.TestCase):
 
         # First call with name="alpha".
         res1 = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json={"name": "alpha", "scopes": ["projects:read"], "mode": "external"},
             headers={**headers, "X-Idempotency-Key": idem_key},
         )
@@ -247,7 +247,7 @@ class ClientAuthTest(unittest.TestCase):
 
         # Same key, different name -> 409.
         res2 = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json={"name": "beta", "scopes": ["projects:read"], "mode": "external"},
             headers={**headers, "X-Idempotency-Key": idem_key},
         )
@@ -263,7 +263,7 @@ class ClientAuthTest(unittest.TestCase):
         body = {"name": "replay-me", "scopes": ["projects:read"], "mode": "external"}
 
         res1 = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json=body,
             headers={**headers, "X-Idempotency-Key": idem_key},
         )
@@ -272,7 +272,7 @@ class ClientAuthTest(unittest.TestCase):
 
         # Same key + same body -> replay (same pairing code returned).
         res2 = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json=body,
             headers={**headers, "X-Idempotency-Key": idem_key},
         )
@@ -285,7 +285,7 @@ class ClientAuthTest(unittest.TestCase):
         """The bootstrap admin created in setUpClass has a working token."""
         # Verify the admin token works for the list endpoint.
         res = self.client.get(
-            "/api/clients",
+            "/api/v1/clients",
             headers=self._auth_header(self._admin_token),
         )
         self.assertEqual(res.status_code, 200, res.text)
@@ -299,14 +299,14 @@ class ClientAuthTest(unittest.TestCase):
     def test_browser_mode_sets_cookie(self):
         """mode=browser pairs set an HttpOnly auth_token cookie."""
         res = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json={"name": "browser-client", "scopes": ["projects:read"], "mode": "browser"},
             headers=self._auth_header(self._admin_token),
         )
         self.assertEqual(res.status_code, 200, res.text)
         code = res.json()["pairing_code"]
 
-        res2 = self.client.post("/api/clients/pair", json={"pairing_code": code})
+        res2 = self.client.post("/api/v1/clients/pair", json={"pairing_code": code})
         self.assertEqual(res2.status_code, 200, res2.text)
         self.assertIn("auth_token", res2.cookies)
 
@@ -315,7 +315,7 @@ class ClientAuthTest(unittest.TestCase):
     def test_invalid_scope_rejected(self):
         """Requesting an unknown scope yields 422."""
         res = self.client.post(
-            "/api/clients/pairing-codes",
+            "/api/v1/clients/pairing-codes",
             json={"name": "bad-scope", "scopes": ["nonexistent:scope"], "mode": "external"},
             headers=self._auth_header(self._admin_token),
         )
@@ -327,7 +327,7 @@ class ClientAuthTest(unittest.TestCase):
     def test_delete_nonexistent_client_returns_404(self):
         """Deleting a client that does not exist yields 404."""
         res = self.client.delete(
-            "/api/clients/client_does_not_exist_12345",
+            "/api/v1/clients/client_does_not_exist_12345",
             headers=self._auth_header(self._admin_token),
         )
         self.assertEqual(res.status_code, 404, res.text)

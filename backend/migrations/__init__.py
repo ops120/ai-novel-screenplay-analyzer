@@ -3,6 +3,6 @@
 from .runner import (
     migrate,
     applied_versions,
-    pending_migrations,
+    discover_migrations,
     MigrationChecksumError,
 )

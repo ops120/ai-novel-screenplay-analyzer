@@ -29,7 +29,7 @@ from services.client_service import (
     verify_pairing_code,
 )
 
-router = APIRouter(prefix="/api/clients", tags=["clients"])
+router = APIRouter(prefix="/clients", tags=["clients"])
 
 PAIRING_CODE_TTL_SECONDS = 300  # 5 minutes
 

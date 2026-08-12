@@ -75,7 +75,7 @@ class EventsApiTest(unittest.TestCase):
         for i in range(5):
             self._insert_event("test.event", self.pid, payload={"i": i})
 
-        res = self.client.get("/api/events", params={"limit": 3})
+        res = self.client.get("/api/v1/events", params={"limit": 3})
         self.assertEqual(res.status_code, 200)
         body = res.json()
         self.assertEqual(len(body["items"]), 3)
@@ -83,7 +83,7 @@ class EventsApiTest(unittest.TestCase):
         self.assertIsNotNone(body["next_cursor"])
 
         # Page 2
-        res2 = self.client.get("/api/events", params={
+        res2 = self.client.get("/api/v1/events", params={
             "after": body["next_cursor"], "limit": 3,
         })
         self.assertEqual(res2.status_code, 200)
@@ -101,7 +101,7 @@ class EventsApiTest(unittest.TestCase):
 
         # Simulate: client saw up to cursor[2], then reconnects.
         reconnect_cursor = cursors[2]
-        res = self.client.get("/api/events", params={"after": reconnect_cursor})
+        res = self.client.get("/api/v1/events", params={"after": reconnect_cursor})
         self.assertEqual(res.status_code, 200)
         items = res.json()["items"]
         returned_cursors = [it["cursor"] for it in items]
@@ -116,7 +116,7 @@ class EventsApiTest(unittest.TestCase):
         self._insert_event("test.event", self.pid)
         self._insert_event("test.event", other_pid)
 
-        res = self.client.get("/api/events", params={"project_id": self.pid})
+        res = self.client.get("/api/v1/events", params={"project_id": self.pid})
         self.assertEqual(res.status_code, 200)
         items = res.json()["items"]
         self.assertTrue(len(items) >= 1)
@@ -136,7 +136,7 @@ class EventsApiTest(unittest.TestCase):
                 "total_chunks": 10,
             },
         )
-        res = self.client.get("/api/events")
+        res = self.client.get("/api/v1/events")
         items = res.json()["items"]
         self.assertGreaterEqual(len(items), 1)
 
@@ -167,7 +167,7 @@ class EventsApiTest(unittest.TestCase):
         scope = {
             "type": "http",
             "method": "GET",
-            "path": "/api/events/stream",
+            "path": "/api/v1/events/stream",
             "query_string": b"",
             "headers": [(b"last-event-id", str(c1).encode())],
         }
@@ -212,7 +212,7 @@ class EventsApiTest(unittest.TestCase):
             scope = {
                 "type": "http",
                 "method": "GET",
-                "path": "/api/events/stream",
+                "path": "/api/v1/events/stream",
                 "query_string": b"",
                 "headers": [],
             }

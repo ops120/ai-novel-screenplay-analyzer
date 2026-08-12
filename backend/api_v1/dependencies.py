@@ -7,12 +7,21 @@ Resolution order for the bearer token:
 
 from __future__ import annotations
 
+import secrets
 import time
 
 from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 _bearer = HTTPBearer(auto_error=False)
+
+
+def get_or_create_request_id(request: Request) -> str:
+    """Return client-supplied X-Request-Id or generate one."""
+    rid = request.headers.get("x-request-id")
+    if rid:
+        return rid
+    return secrets.token_hex(8)
 
 
 async def get_current_client(request: Request) -> dict:

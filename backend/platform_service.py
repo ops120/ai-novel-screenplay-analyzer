@@ -151,6 +151,202 @@ def init_platform_schema(conn):
             FOREIGN KEY (result_set_id) REFERENCES result_sets(id)
         )
     """)
+    # Platform tables needed by v1 API (Tasks 5, 13, 14, 15)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS api_clients (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            token_hash TEXT NOT NULL UNIQUE,
+            scopes TEXT NOT NULL DEFAULT '[]',
+            mode TEXT NOT NULL DEFAULT 'external',
+            revoked INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT '',
+            last_used_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pairing_codes (
+            code_hash TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            scopes TEXT NOT NULL DEFAULT '[]',
+            mode TEXT NOT NULL DEFAULT 'external',
+            used INTEGER NOT NULL DEFAULT 0,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS idempotency_records (
+            client_id TEXT NOT NULL,
+            route TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            request_hash TEXT NOT NULL DEFAULT '',
+            status_code INTEGER NOT NULL DEFAULT 200,
+            response_json TEXT NOT NULL DEFAULT '{}',
+            resource_id TEXT,
+            expires_at TEXT,
+            PRIMARY KEY (client_id, route, idempotency_key)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS event_log (
+            cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT,
+            event_type TEXT NOT NULL DEFAULT '',
+            resource_type TEXT NOT NULL DEFAULT '',
+            resource_id TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            occurred_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id TEXT PRIMARY KEY,
+            request_id TEXT NOT NULL DEFAULT '',
+            client_id TEXT,
+            action TEXT NOT NULL DEFAULT '',
+            resource_type TEXT NOT NULL DEFAULT '',
+            resource_id TEXT NOT NULL DEFAULT '',
+            outcome TEXT NOT NULL DEFAULT '',
+            occurred_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS entity_alias_rules (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            alias_label TEXT NOT NULL,
+            canonical_label TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'manual',
+            created_at TEXT NOT NULL DEFAULT '',
+            archived_at TEXT,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_active_alias_rule
+        ON entity_alias_rules(project_id, alias_label)
+        WHERE archived_at IS NULL
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS relationship_occurrences (
+            result_set_id TEXT NOT NULL,
+            relationship_key TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            chapter TEXT NOT NULL DEFAULT '',
+            stage TEXT NOT NULL DEFAULT '',
+            evidence_id TEXT,
+            PRIMARY KEY (result_set_id, relationship_key, ordinal),
+            FOREIGN KEY (result_set_id) REFERENCES result_sets(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS evidence_spans (
+            id TEXT PRIMARY KEY,
+            result_set_id TEXT NOT NULL,
+            source_version_id TEXT,
+            subject_type TEXT NOT NULL DEFAULT '',
+            subject_key TEXT NOT NULL DEFAULT '',
+            chapter TEXT NOT NULL DEFAULT '',
+            start_offset INTEGER NOT NULL DEFAULT 0,
+            end_offset INTEGER NOT NULL DEFAULT 0,
+            quote_hash TEXT NOT NULL DEFAULT '',
+            granularity TEXT NOT NULL DEFAULT 'chapter_only',
+            FOREIGN KEY (result_set_id) REFERENCES result_sets(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS upload_sessions (
+            id TEXT PRIMARY KEY,
+            client_id TEXT,
+            project_id TEXT,
+            expected_bytes INTEGER NOT NULL DEFAULT 0,
+            received_bytes INTEGER NOT NULL DEFAULT 0,
+            expected_hash TEXT NOT NULL DEFAULT '',
+            temp_name TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            expires_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS operation_jobs (
+            id TEXT PRIMARY KEY,
+            project_id TEXT,
+            kind TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'queued',
+            options_json TEXT NOT NULL DEFAULT '{}',
+            progress_json TEXT NOT NULL DEFAULT '{}',
+            artifact_name TEXT NOT NULL DEFAULT '',
+            worker_id TEXT,
+            lease_expires_at TEXT,
+            error_code TEXT NOT NULL DEFAULT '',
+            error_message TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            started_at TEXT,
+            finished_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            checksum TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS analysis_draft_entities (
+            job_id TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (job_id, entity_key),
+            FOREIGN KEY (job_id) REFERENCES analysis_jobs(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS analysis_draft_relationships (
+            job_id TEXT NOT NULL,
+            relationship_key TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (job_id, relationship_key),
+            FOREIGN KEY (job_id) REFERENCES analysis_jobs(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS analysis_job_sources (
+            job_id TEXT NOT NULL,
+            source_version_id TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'primary',
+            PRIMARY KEY (job_id, source_version_id),
+            FOREIGN KEY (job_id) REFERENCES analysis_jobs(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chapter_boundary_sets (
+            id TEXT PRIMARY KEY,
+            source_version_id TEXT NOT NULL,
+            version_no INTEGER NOT NULL DEFAULT 1,
+            detector_version TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'detected',
+            created_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (source_version_id) REFERENCES source_versions(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chapter_boundaries (
+            set_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            start_offset INTEGER NOT NULL DEFAULT 0,
+            end_offset INTEGER NOT NULL DEFAULT 0,
+            confidence REAL NOT NULL DEFAULT 1.0,
+            detector TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (set_id, ordinal),
+            FOREIGN KEY (set_id) REFERENCES chapter_boundary_sets(id) ON DELETE CASCADE
+        )
+    """)
 
 
 # -------- Source version helpers --------

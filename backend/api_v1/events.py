@@ -60,7 +60,7 @@ def _row_to_sse(row: dict) -> str:
 # GET /api/events  --  cursor-paginated list
 # ---------------------------------------------------------------------------
 
-@router.get("/api/events")
+@router.get("/events")
 def list_events(
     project_id: str | None = Query(None),
     after: int | None = Query(None, alias="after"),
@@ -111,7 +111,7 @@ def _poller_thread(conn_factory, project_id, last_cursor, out_q, stop_event):
         out_q.put(_SENTINEL)
 
 
-@router.get("/api/events/stream")
+@router.get("/events/stream")
 async def stream_events(request: Request, project_id: str | None = Query(None)):
     """SSE endpoint.
 

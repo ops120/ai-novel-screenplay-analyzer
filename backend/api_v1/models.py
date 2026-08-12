@@ -28,7 +28,7 @@ if _BACKEND not in sys.path:
 
 from services import model_service
 
-router = APIRouter(prefix="/v1/models", tags=["models-v1"])
+router = APIRouter(prefix="/models", tags=["models-v1"])
 
 
 # ---------------------------------------------------------------------------

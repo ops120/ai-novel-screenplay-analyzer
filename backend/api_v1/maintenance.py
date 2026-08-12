@@ -46,13 +46,13 @@ class MaintenanceJobIn(BaseModel):
 
 # ---------- Health endpoints ----------
 
-@router.get("/live")
+@router.get("/admin/live")
 def live():
     """Liveness probe -- always 200."""
     return {"status": "ok"}
 
 
-@router.get("/ready")
+@router.get("/admin/ready")
 def ready():
     """Readiness probe -- 503 during maintenance."""
     if operation_runner.is_maintenance_mode():
