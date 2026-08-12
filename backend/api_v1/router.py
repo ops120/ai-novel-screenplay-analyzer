@@ -1,8 +1,12 @@
-"""v1 API router — aggregates all v1 sub-routers."""
+"""API v1 router — includes sources and chapters sub-routers."""
+
+from __future__ import annotations
 
 from fastapi import APIRouter
 
-from api_v1.projects import router as projects_router
+from api_v1.sources import router as sources_router
+from api_v1.chapters import router as chapters_router
 
-v1_router = APIRouter()
-v1_router.include_router(projects_router, tags=["projects"])
+api_v1_router = APIRouter(prefix="/api/v1")
+api_v1_router.include_router(sources_router)
+api_v1_router.include_router(chapters_router)

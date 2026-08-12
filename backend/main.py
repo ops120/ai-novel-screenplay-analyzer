@@ -64,8 +64,11 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
+from repositories import sources as sources_repo
+from api_v1.router import api_v1_router
 
 app = FastAPI()
+app.include_router(api_v1_router)
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -104,16 +107,24 @@ def _maybe_add_cors_headers(response: JSONResponse, request: Request) -> JSONRes
     return response
 
 
+STORYMAP_MAX_SOURCE_BYTES = int(os.environ.get("STORYMAP_MAX_SOURCE_BYTES", str(20 * 1024 * 1024)))
+
+
 def _body_size_limit_for(request: Request) -> int:
     """按 URL + method 计算请求体上限。
 
     专用 PUT /api/task-progress/{id} 给 64MB（写原文断点），其它端点保持 10MB。
+    POST /api/v1/sources/{id}/versions 走 STORYMAP_MAX_SOURCE_BYTES（默认 20MB）。
     单独的 URL 前缀匹配避免误伤：仅该路径的 PUT 走大通道，POST/DELETE 仍走 10MB。
     """
     if (request.method == "PUT"
             and (request.url.path.startswith("/api/task-progress/")
                  or request.url.path.endswith("/text"))):
         return SPECIAL_LARGE_PUT_LIMIT_BYTES
+    if (request.method == "POST"
+            and "/versions" in request.url.path
+            and request.url.path.startswith("/api/v1/sources/")):
+        return STORYMAP_MAX_SOURCE_BYTES
     return MAX_BODY_BYTES
 
 
@@ -326,6 +337,9 @@ def init_db():
 
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
+
+        # Task 7: immutable source versions and chapter boundaries.
+        sources_repo.init_sources_schema(conn)
 
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
@@ -1090,7 +1104,11 @@ def put_project_text(pid: str, body: ProjectTextIn):
     - 64MB 字节上限（与 task-progress 通道一致；中文 UTF-8 ≈ 2200w 字符）
     - 若项目不存在 → 404（FK 不会静默吃掉，由路由显式校验）
     - 重复 PUT：覆盖式 UPSERT
+    - Task 7: also appends a source version (dedup by content hash).
     """
+    from services.source_service import create_version, _normalize_crlf
+    from repositories.sources import list_sources_for_project, insert_source as _insert_src
+
     conn = get_db()
     try:
         exists = conn.execute(
@@ -1111,6 +1129,19 @@ def put_project_text(pid: str, body: ProjectTextIn):
                 chars=excluded.chars,
                 updated_at=excluded.updated_at
         ''', (pid, body.text, body.encoding or "utf-8", chars, int(time.time() * 1000)))
+
+        # Task 7: append source version for backward compatibility.
+        # Find or create a default source for this project.
+        sources = list_sources_for_project(conn, pid)
+        if sources:
+            source_id = sources[0]["id"]
+        else:
+            import secrets as _secrets
+            source_id = f"src_{_secrets.token_urlsafe(12)}"
+            _insert_src(conn, source_id, pid, "default", int(time.time() * 1000))
+
+        create_version(conn, source_id, body.text)
+
         conn.commit()
     finally:
         conn.close()
@@ -1335,11 +1366,13 @@ def delete_project_failure(pid: str):
 def get_project_chapters(pid: str):
     """v26.4：返回项目的章节范围（用于前端章节选择器）。
 
-    - 加载 project_text，按 Python 移植的章节识别扫描。
+    Task 7: reads from latest source version boundaries first, falls back to project_text.
     - 返回 { status, projectId, ranges: [{chapter, start}], count }。
     - 项目不存在 → 404。
     - 项目无原文 → 200 但 ranges=[]（不报错，让前端兜底）。
     """
+    from services.chapter_service import get_boundaries_for_project
+
     conn = get_db()
     try:
         exists = conn.execute(
@@ -1350,6 +1383,21 @@ def get_project_chapters(pid: str):
                 "status": "error", "error": "project_not_found",
                 "message": f"项目 {pid!r} 不存在",
             })
+
+        # Task 7: try source version boundaries first
+        boundaries = get_boundaries_for_project(conn, pid)
+        if boundaries:
+            # Convert to old format {chapter, start} for backward compat
+            ranges = [{"chapter": b["chapter"], "start": b["start_offset"]}
+                      for b in boundaries]
+            return {
+                "status": "success",
+                "projectId": pid,
+                "ranges": ranges,
+                "count": len(ranges),
+            }
+
+        # Fallback to project_text
         row = conn.execute(
             "SELECT text FROM project_text WHERE project_id=?", (pid,)
         ).fetchone()
