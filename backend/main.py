@@ -54,10 +54,13 @@ v9.1 稳定性 hotfix（v9 实测：_lookup_llm_model 间歇抛 "no such table: 
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel, Field, ConfigDict, AliasChoices, ValidationError, field_validator
 from openai import OpenAI
 from typing import Optional, List, Any
 import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
+
+from api_v1.router import v1_router
 
 # v25-fix：大文本进度断点改用本地持久化（替换浏览器 localStorage 5MB 配额）。
 # 需要写入原始文本（999 测试约 15MB，未来长卷可达 30MB+），所以 PUT /api/task-progress/{id}
@@ -71,7 +74,23 @@ try:
 except ImportError:
     import db as db_helper
 
-app = FastAPI()
+app = FastAPI(openapi_url=None)
+
+# ---------- v1 platform protocol (Task 4) ----------
+# Register openapi.json BEFORE including the router so the catch-all does not shadow it.
+
+
+@app.get("/api/v1/openapi.json", include_in_schema=False)
+def v1_openapi():
+    """Filtered OpenAPI schema — only v1 routes."""
+    return get_openapi(
+        title="AI Novel Analyzer — v1 Platform API",
+        version="1.0.0",
+        routes=v1_router.routes,
+    )
+
+
+app.include_router(v1_router, prefix="/api/v1")
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -142,6 +161,27 @@ async def limit_body_size(request: Request, call_next):
                      "message": f"请求体超过 {limit // 1024 // 1024}MB 上限"},
         ), request)
     return await call_next(request)
+
+
+# ---------- Task 4: X-Request-Id middleware for all /api/v1/* responses ----------
+import uuid as _uuid
+
+
+@app.middleware("http")
+async def v1_request_id_middleware(request: Request, call_next):
+    """Ensure every /api/v1/* response carries an X-Request-Id header.
+
+    If the client sent X-Request-Id, echo it back; otherwise generate one.
+    This catches responses produced by FastAPI itself (e.g. 422 validation)
+    that bypass our per-endpoint handlers.
+    """
+    if not request.url.path.startswith("/api/v1/"):
+        return await call_next(request)
+    rid = request.headers.get("x-request-id") or _uuid.uuid4().hex
+    response = await call_next(request)
+    if "x-request-id" not in response.headers:
+        response.headers["X-Request-Id"] = rid
+    return response
 
 
 # v9.1-Fix-0：导入期就固化成绝对路径。
