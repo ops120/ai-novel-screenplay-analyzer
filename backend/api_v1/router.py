@@ -1,7 +1,11 @@
-"""Central API v1 router.  Includes all sub-routers."""
+"""v1 API router aggregator.
+
+Includes all v1 sub-routers.
+"""
 
 from fastapi import APIRouter
-from api_v1 import events
 
-router = APIRouter()
-router.include_router(events.router)
+from api_v1.models import router as models_router
+
+router = APIRouter(prefix="/api")
+router.include_router(models_router)
