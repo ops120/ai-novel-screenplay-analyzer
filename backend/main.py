@@ -332,6 +332,12 @@ def init_db():
             UNIQUE (project_id, alias_label)
         )''')
 
+        # Task 5: client auth and idempotency tables.
+        from repositories.clients import init_clients_schema
+        from repositories.idempotency import init_idempotency_schema
+        init_clients_schema(conn)
+        init_idempotency_schema(conn)
+
 
         # ---------- v9.1-Fix-2：启动自检（PRAGMA 实际值，不是「我们设过了」） ----------
         journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -376,6 +382,10 @@ try:
     task_engine.mark_stale_tasks_interrupted()
 except Exception as _e:
     print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
+
+# Task 5: include v1 API router (client auth, pairing, idempotent writes).
+from api_v1.router import router as _v1_router
+app.include_router(_v1_router)
 
 
 # ==================== 通用 ID 生成 ====================
