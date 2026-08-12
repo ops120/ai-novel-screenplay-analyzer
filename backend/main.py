@@ -270,6 +270,12 @@ def init_db():
             ("ALTER TABLE edges ADD COLUMN occurrence INTEGER NOT NULL DEFAULT 1", 'edges.occurrence'),
             # v26：旧库（v25 之前）没有 description 列；给已存在的 projects 表加列。
             ("ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT ''", 'projects.description'),
+            # Task 6: platform columns for soft-archive and optimistic locking.
+            ("ALTER TABLE projects ADD COLUMN external_ref TEXT", 'projects.external_ref'),
+            ("ALTER TABLE projects ADD COLUMN archived_at TEXT", 'projects.archived_at'),
+            ("ALTER TABLE projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0", 'projects.revision'),
+            ("ALTER TABLE projects ADD COLUMN created_at TEXT NOT NULL DEFAULT ''", 'projects.created_at'),
+            ("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''", 'projects.updated_at'),
         ]:
             try:
                 conn.execute(ddl)
@@ -332,6 +338,11 @@ def init_db():
             UNIQUE (project_id, alias_label)
         )''')
 
+        # Task 6: conditional unique index on external_ref (NULLs allowed to repeat).
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_external_ref "
+            "ON projects(external_ref) WHERE external_ref IS NOT NULL"
+        )
 
         # ---------- v9.1-Fix-2：启动自检（PRAGMA 实际值，不是「我们设过了」） ----------
         journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -376,6 +387,10 @@ try:
     task_engine.mark_stale_tasks_interrupted()
 except Exception as _e:
     print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
+
+# Task 6: mount v1 router
+from api_v1.router import v1_router
+app.include_router(v1_router, prefix="/api/v1")
 
 
 # ==================== 通用 ID 生成 ====================
@@ -898,6 +913,7 @@ def list_projs():
     try:
         # 项目库卡片需要与项目详情中的可见图谱保持一致：边的统计排除
         # source/target 不存在的孤立边，避免列表数字与详情数字不一致。
+        # Task 6: filter out soft-archived projects from the default list.
         rows = conn.execute("""
             SELECT
                 p.*,
@@ -925,6 +941,7 @@ def list_projs():
                     0
                 ) AS lastUpdateAt
             FROM projects p
+            WHERE p.archived_at IS NULL
         """).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -965,17 +982,26 @@ def add_proj(p: ProjectIn):
 
 @app.delete("/api/projects/{pid}")
 def delete_proj(pid: str):
-    """删除项目及其所有数据。Fix-3：兼容旧 hex ID 与新 22 字符 ID。"""
-    # v27: cancel running engine tasks first; FK CASCADE will clean tasks rows.
+    """Task 6: soft-archive instead of physical delete.
+    Returns the original success shape for backward compatibility.
+    Does NOT physically delete nodes, edges, or project_text.
+    """
+    from services import project_service as _ps
+    # v27: cancel running engine tasks first.
     try:
         task_engine.cancel_tasks_for_project(pid)
     except Exception as _e:
         print(f"warn: cancel_tasks_for_project({pid}) failed: {_e}", flush=True)
     conn = get_db()
     try:
-        conn.execute("DELETE FROM projects WHERE id=?", (pid,))
-        conn.execute("DELETE FROM nodes WHERE project_id=?", (pid,))
-        conn.execute("DELETE FROM edges WHERE project_id=?", (pid,))
+        existing = _ps.get_project(conn, pid)
+        if not existing:
+            # Keep legacy behavior: physical delete was idempotent
+            return {"status": "success"}
+        if existing.get("archived_at"):
+            # Already archived
+            return {"status": "success"}
+        _ps.soft_archive_project(conn, pid)
         conn.commit()
     finally:
         conn.close()
@@ -987,7 +1013,9 @@ def rename_proj(pid: str, p: ProjectIn):
     """更新项目。Fix-3：兼容两种 ID 格式。
     v20.2：name 重名检查保留（排除自身），命中返回 409。
     v26：name 为空字符串时保持原值（不触发重名检查）；description 始终按调用方传入值更新。
+    Task 6: delegates to project_service (fetches current revision for optimistic lock).
     """
+    from services import project_service as _ps
     name = (p.name or '').strip()
     description = p.description or ""
     conn = get_db()
@@ -1002,17 +1030,21 @@ def rename_proj(pid: str, p: ProjectIn):
                     status_code=409,
                     detail={"error": "duplicate_name", "name": name, "existing_id": existing["id"]},
                 )
-        # 命名列更新；name 为空 → 仅更新 description
-        if name:
-            conn.execute(
-                "UPDATE projects SET name=?, description=? WHERE id=?",
-                (name, description, pid),
-            )
-        else:
-            conn.execute(
-                "UPDATE projects SET description=? WHERE id=?",
-                (description, pid),
-            )
+        # Fetch current revision for optimistic lock
+        current = _ps.get_project(conn, pid)
+        if not current:
+            raise HTTPException(status_code=404, detail={"error": "project_not_found"})
+        if current.get("archived_at"):
+            raise HTTPException(status_code=410, detail={"error": "project_archived"})
+        # name 为空 → 仅更新 description
+        updated = _ps.update_project(
+            conn, pid,
+            current_revision=current["revision"],
+            name=name if name else None,
+            description=description,
+        )
+        if not updated:
+            raise HTTPException(status_code=409, detail={"error": "revision_conflict"})
         conn.commit()
     finally:
         conn.close()
