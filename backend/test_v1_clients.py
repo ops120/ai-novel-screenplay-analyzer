@@ -32,11 +32,19 @@ class ClientAuthTest(unittest.TestCase):
         # Purge cached modules so the new DB path takes effect.
         for mod_name in list(sys.modules):
             if mod_name in ("main", "progress_repository", "task_engine",
+                            "db", "platform_schema",
                             "repositories", "repositories.clients",
                             "repositories.idempotency",
+                            "repositories.jobs", "repositories.results",
+                            "repositories.events", "repositories.aliases",
                             "services", "services.client_service",
+                            "services.job_service", "services.result_service",
+                            "services.alias_service",
                             "api_v1", "api_v1.router", "api_v1.clients",
-                            "api_v1.dependencies"):
+                            "api_v1.dependencies", "api_v1.jobs",
+                            "api_v1.results", "api_v1.aliases",
+                            "schemas_v1", "schemas_v1.jobs", "schemas_v1.results",
+                            "job_runner"):
                 del sys.modules[mod_name]
 
         # Bootstrap the very first admin client (loopback, no auth).

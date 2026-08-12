@@ -24,7 +24,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from repositories.jobs import init_jobs_schema
-from api_v1.jobs import router as jobs_router
 
 
 class _NoCloseConn:
@@ -34,6 +33,7 @@ class _NoCloseConn:
     def execute(self, *a, **kw): return self._conn.execute(*a, **kw)
     def executemany(self, *a, **kw): return self._conn.executemany(*a, **kw)
     def commit(self, *a, **kw): return self._conn.commit(*a, **kw)
+    def rollback(self, *a, **kw): return self._conn.rollback(*a, **kw)
     def close(self): pass
     def fetchone(self): return self._conn.fetchone()
     @property
@@ -95,14 +95,20 @@ def _make_test_app_and_conn():
         )
     """)
     init_jobs_schema(conn)
+    # Seed a default project (required by platform_schema FK on analysis_jobs.project_id)
+    conn.execute(
+        "INSERT OR IGNORE INTO projects (id, name) VALUES (?, ?)",
+        ("default_proj", "Default Project"),
+    )
     conn.commit()
 
     app = FastAPI()
-    app.include_router(jobs_router)
+    # Import router fresh to ensure it uses the same module instance
+    import api_v1.jobs as jobs_mod
+    app.include_router(jobs_mod.router)
 
     # Monkey-patch _get_conn to return a no-close wrapper.
     wrapped = _NoCloseConn(conn)
-    import api_v1.jobs as jobs_mod
     original_get_conn = jobs_mod._get_conn
     jobs_mod._get_conn = lambda: wrapped
 
@@ -130,7 +136,7 @@ class TestStateTransitions(unittest.TestCase):
         self.conn.close()
 
     def _submit(self) -> str:
-        resp = self.client.post("/analysis-jobs", json={
+        resp = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv1", "sv2"],
             "profile": "test",
         })
@@ -285,7 +291,7 @@ class TestSubmitDefaults(unittest.TestCase):
             ("m_default", "test", "openai", "k", "http://u", "gpt-4", 1),
         )
         self.conn.commit()
-        resp = self.client.post("/analysis-jobs", json={
+        resp = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv1"],
             "profile": "p",
         })
@@ -293,7 +299,7 @@ class TestSubmitDefaults(unittest.TestCase):
         self.assertEqual(resp.json()["model_id"], "m_default")
 
     def test_submit_rejects_when_no_default_model(self):
-        resp = self.client.post("/analysis-jobs", json={
+        resp = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv1"],
             "profile": "p",
         })
@@ -301,7 +307,7 @@ class TestSubmitDefaults(unittest.TestCase):
         self.assertIn("MODEL_NOT_CONFIGURED", resp.text)
 
     def test_submit_rejects_unknown_model_id(self):
-        resp = self.client.post("/analysis-jobs", json={
+        resp = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv1"],
             "profile": "p",
             "model_id": "nonexistent",
@@ -370,7 +376,7 @@ class TestQueryEndpoints(unittest.TestCase):
         self.conn.close()
 
     def test_submit_and_get(self):
-        resp = self.client.post("/analysis-jobs", json={
+        resp = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv1", "sv2"],
             "profile": "test",
         })
@@ -385,11 +391,11 @@ class TestQueryEndpoints(unittest.TestCase):
         self.assertEqual(resp.json()["total_chunks"], 2)
 
     def test_list_jobs(self):
-        self.client.post("/analysis-jobs", json={
+        self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv1"],
             "profile": "p1",
         })
-        self.client.post("/analysis-jobs", json={
+        self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv2"],
             "profile": "p2",
         })
@@ -398,7 +404,7 @@ class TestQueryEndpoints(unittest.TestCase):
         self.assertEqual(len(resp.json()), 2)
 
     def test_list_filter_by_status(self):
-        self.client.post("/analysis-jobs", json={
+        self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv1"],
             "profile": "p1",
         })
@@ -411,7 +417,7 @@ class TestQueryEndpoints(unittest.TestCase):
         self.assertEqual(len(resp.json()), 0)
 
     def test_get_result(self):
-        resp = self.client.post("/analysis-jobs", json={
+        resp = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["sv1", "sv2"],
             "profile": "test",
         })
@@ -446,22 +452,22 @@ class TestInputHash(unittest.TestCase):
         self.conn.close()
 
     def test_same_input_same_hash(self):
-        r1 = self.client.post("/analysis-jobs", json={
+        r1 = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["a", "b"],
             "profile": "p",
         })
-        r2 = self.client.post("/analysis-jobs", json={
+        r2 = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["b", "a"],
             "profile": "p",
         })
         self.assertEqual(r1.json()["input_hash"], r2.json()["input_hash"])
 
     def test_different_input_different_hash(self):
-        r1 = self.client.post("/analysis-jobs", json={
+        r1 = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["a"],
             "profile": "p",
         })
-        r2 = self.client.post("/analysis-jobs", json={
+        r2 = self.client.post("/analysis-jobs?project_id=default_proj", json={
             "source_version_ids": ["b"],
             "profile": "p",
         })

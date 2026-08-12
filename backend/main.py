@@ -64,8 +64,28 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
+from contextlib import asynccontextmanager
+import job_runner
+from repositories.jobs import init_jobs_schema
+from api_v1.router import router as v1_router
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app):
+    # Startup: start the background job runner
+    await job_runner.start_runner(get_db)
+    yield
+    # Shutdown: stop the runner gracefully
+    await job_runner.stop_runner()
+
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(v1_router, prefix="/api/v1")
+
+# Include the clients router directly (it has its own /api/clients prefix,
+# so it must NOT be nested under /api/v1 to avoid /api/v1/api/clients)
+from api_v1.clients import router as _clients_router
+app.include_router(_clients_router)
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -270,6 +290,12 @@ def init_db():
             ("ALTER TABLE edges ADD COLUMN occurrence INTEGER NOT NULL DEFAULT 1", 'edges.occurrence'),
             # v26：旧库（v25 之前）没有 description 列；给已存在的 projects 表加列。
             ("ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT ''", 'projects.description'),
+            # Task 6: project CRUD with soft-archive, cursor pagination, external_ref.
+            ("ALTER TABLE projects ADD COLUMN external_ref TEXT", 'projects.external_ref'),
+            ("ALTER TABLE projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0", 'projects.revision'),
+            ("ALTER TABLE projects ADD COLUMN created_at TEXT NOT NULL DEFAULT ''", 'projects.created_at'),
+            ("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''", 'projects.updated_at'),
+            ("ALTER TABLE projects ADD COLUMN archived_at TEXT", 'projects.archived_at'),
         ]:
             try:
                 conn.execute(ddl)
@@ -321,7 +347,23 @@ def init_db():
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
 
-        # v30: platform schema (jobs, drafts, result sets, events).
+        # Task 7: source versions and chapter boundaries (must run before platform_schema
+        # to create source_versions table with the correct columns).
+        from repositories.sources import init_sources_schema
+        init_sources_schema(conn)
+
+        # Task 9: durable AnalysisJob tables (schema owned by repositories.jobs).
+        init_jobs_schema(conn)
+
+        # Task 5: client pairing and API tokens.
+        from repositories.clients import init_clients_schema
+        init_clients_schema(conn)
+
+        # Idempotency records for safe replay.
+        from repositories.idempotency import init_idempotency_schema
+        init_idempotency_schema(conn)
+
+        # v30: platform schema (result sets, evidence, events, etc.).
         from platform_schema import init_platform_schema
         init_platform_schema(conn)
 
@@ -929,6 +971,7 @@ def list_projs():
                     0
                 ) AS lastUpdateAt
             FROM projects p
+            WHERE p.archived_at IS NULL
         """).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -969,17 +1012,18 @@ def add_proj(p: ProjectIn):
 
 @app.delete("/api/projects/{pid}")
 def delete_proj(pid: str):
-    """删除项目及其所有数据。Fix-3：兼容旧 hex ID 与新 22 字符 ID。"""
-    # v27: cancel running engine tasks first; FK CASCADE will clean tasks rows.
+    """Soft-archive: sets archived_at, bumps revision.
+    Does NOT physically delete nodes, edges, or project_text.
+    """
+    # v27: cancel running engine tasks first.
     try:
         task_engine.cancel_tasks_for_project(pid)
     except Exception as _e:
         print(f"warn: cancel_tasks_for_project({pid}) failed: {_e}", flush=True)
     conn = get_db()
     try:
-        conn.execute("DELETE FROM projects WHERE id=?", (pid,))
-        conn.execute("DELETE FROM nodes WHERE project_id=?", (pid,))
-        conn.execute("DELETE FROM edges WHERE project_id=?", (pid,))
+        from repositories.projects import soft_archive_project
+        soft_archive_project(conn, pid)
         conn.commit()
     finally:
         conn.close()
@@ -1083,6 +1127,11 @@ def put_project_text(pid: str, body: ProjectTextIn):
                 chars=excluded.chars,
                 updated_at=excluded.updated_at
         ''', (pid, body.text, body.encoding or "utf-8", chars, int(time.time() * 1000)))
+
+        # Bridge: also create a source + source version in the v1 sources system.
+        from services.source_service import create_source_and_version
+        create_source_and_version(conn, pid, body.text)
+
         conn.commit()
     finally:
         conn.close()

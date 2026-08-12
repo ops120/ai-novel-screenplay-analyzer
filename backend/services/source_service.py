@@ -43,8 +43,27 @@ def create_source(conn, project_id: str, name: str = "untitled") -> Dict[str, An
     source_id = _new_id("src")
     now = _now_ms()
     repo.insert_source(conn, source_id, project_id, name, now)
-    conn.commit()
     return {"id": source_id, "project_id": project_id, "name": name, "created_at": str(now)}
+
+
+def create_source_and_version(conn, project_id: str, text: str) -> Dict[str, Any]:
+    """Bridge: create a source + first version from legacy PUT /text.
+
+    If a source already exists for this project, reuse it. If the same
+    content hash already exists, the version is deduplicated.
+    """
+    # Check if a source already exists for this project
+    existing = repo.list_sources_for_project(conn, project_id)
+    if existing:
+        source_id = existing[0]["id"]
+    else:
+        source_id = _new_id("src")
+        now = _now_ms()
+        repo.insert_source(conn, source_id, project_id, "project_text", now)
+
+    # Create version (with dedup)
+    ver, dedup = create_version(conn, source_id, text)
+    return {"source_id": source_id, "version": ver, "deduplicated": dedup}
 
 
 def get_source(conn, source_id: str) -> Dict[str, Any]:

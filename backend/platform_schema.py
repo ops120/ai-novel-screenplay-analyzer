@@ -24,24 +24,9 @@ def init_platform_schema(conn: sqlite3.Connection):
         ON source_documents(project_id, external_ref)
         WHERE external_ref IS NOT NULL''')
 
-    conn.execute('''CREATE TABLE IF NOT EXISTS source_versions (
-        id TEXT PRIMARY KEY,
-        source_id TEXT NOT NULL,
-        version_no INTEGER NOT NULL,
-        content TEXT NOT NULL,
-        content_hash TEXT NOT NULL,
-        raw_content_hash TEXT NOT NULL DEFAULT '',
-        external_revision_id TEXT,
-        normalization_json TEXT NOT NULL DEFAULT '{}',
-        char_count INTEGER NOT NULL DEFAULT 0,
-        byte_count INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL DEFAULT '',
-        FOREIGN KEY (source_id) REFERENCES source_documents(id) ON DELETE CASCADE
-    )''')
-    conn.execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_sv_source_version
-        ON source_versions(source_id, version_no)''')
-    conn.execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_sv_source_hash
-        ON source_versions(source_id, content_hash)''')
+    # source_versions is created by init_sources_schema (repositories/sources.py)
+    # which uses version_number, text, char_count columns.
+    # platform_schema does NOT create this table to avoid column conflicts.
 
     conn.execute('''CREATE TABLE IF NOT EXISTS analysis_jobs (
         id TEXT PRIMARY KEY,
@@ -201,3 +186,17 @@ def init_platform_schema(conn: sqlite3.Connection):
         payload_json TEXT NOT NULL DEFAULT '{}',
         occurred_at TEXT NOT NULL DEFAULT ''
     )''')
+
+    # Task 11: entity alias rules (project-scoped, soft-delete via archived_at)
+    conn.execute('''CREATE TABLE IF NOT EXISTS entity_alias_rules (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        alias TEXT NOT NULL,
+        canonical TEXT NOT NULL,
+        archived_at TEXT,
+        created_at TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+    )''')
+    conn.execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_alias_active
+        ON entity_alias_rules(project_id, alias)
+        WHERE archived_at IS NULL''')

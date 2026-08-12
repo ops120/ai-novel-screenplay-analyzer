@@ -1,169 +1,286 @@
-"""Job runner — drives analysis jobs through chunk processing and result publishing.
-
-This module bridges the existing task_engine (chunk-level processing) with the
-new result publishing pipeline. After all chunks complete (or on partial/failed
-completion), it calls result_service to atomically publish immutable result sets.
+"""Background job runner with lease-based claim and graceful shutdown.
 
 Design:
-  - Each job is claimed by a worker via lease.
-  - Chunks are processed one at a time (or concurrently within the same job).
-  - On completion, the runner calls publish_result in a BEGIN IMMEDIATE tx.
-  - If publishing fails, the job transitions to 'failed' and the tx rolls back.
+- Main claim loop: poll every 2 seconds for a claimable job.
+- Lease renewal: every 15 seconds while running.
+- Default lease: 45 seconds.
+- Chunk processing: one at a time; check status between chunks.
+- Graceful shutdown: stop claim, wait current chunk max 30s, write checkpoint, stop.
+- No threads created at module import time.
+
+Exported:
+- start_runner(get_db_fn) -> None   (call from lifespan)
+- stop_runner() -> None              (call from lifespan shutdown)
+- is_running() -> bool               (for tests)
 """
 
+from __future__ import annotations
+
+import asyncio
 import json
+import logging
+import os
 import secrets
-import sqlite3
 import time
+from typing import Any, Callable, Dict, Optional
 
-from db import get_connection
-from repositories.jobs import JobRepository
-from repositories.results import ResultRepository
-from services.result_service import (
-    merge_chunk_into_drafts,
-    publish_result,
-    QualityGateError,
-)
+from repositories import jobs as repo
+from schemas_v1.jobs import ChunkStatus
+
+logger = logging.getLogger(__name__)
+
+# --------------- Configuration ---------------
+
+DEFAULT_LEASE_SECONDS = 45.0
+RENEWAL_INTERVAL = 15.0
+CLAIM_INTERVAL = 2.0
+SHUTDOWN_WAIT_MAX = 30.0
+
+# --------------- Module state ---------------
+
+_runner_task: Optional[asyncio.Task] = None
+_shutdown_event: Optional[asyncio.Event] = None
+_get_db: Optional[Callable] = None
+_worker_id: str = ""
+
+# Injected processor: async fn(conn, job_id, chunk) -> result_dict
+# Falls back to a no-op placeholder if not set.
+_chunk_processor: Optional[Callable] = None
 
 
-def _now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+def set_chunk_processor(fn: Callable) -> None:
+    """Set the async function that processes a single chunk.
+
+    Signature: async fn(conn, job_id: str, chunk: dict) -> dict
+    The returned dict is stored as the chunk's result JSON.
+    """
+    global _chunk_processor
+    _chunk_processor = fn
 
 
-def _worker_id() -> str:
-    return "w_" + secrets.token_hex(8)
+def _default_chunk_processor(get_db_fn, job_id: str, chunk: dict) -> Dict[str, Any]:
+    """Placeholder processor: marks the chunk as analyzed with empty result."""
+    return {"nodes": [], "edges": [], "chunk_index": chunk["chunk_index"]}
 
 
-class JobRunner:
-    """Processes analysis jobs: claim, run chunks, publish results."""
+async def _process_chunk(get_db_fn, job_id: str, chunk: dict) -> Dict[str, Any]:
+    """Delegate to the injected processor or the default.
 
-    def __init__(self, conn: sqlite3.Connection | None = None):
-        self._conn = conn
-        self._worker = _worker_id()
+    The processor signature is: async fn(get_db_fn, job_id, chunk) -> dict
+    The processor can call get_db_fn() to get a connection for DB operations.
+    """
+    fn = _chunk_processor or _default_chunk_processor
+    return await fn(get_db_fn, job_id, chunk)
 
-    def _get_conn(self) -> sqlite3.Connection:
-        return self._conn or get_connection()
 
-    def run_job(self, job_id: str, chunk_executor) -> dict:
-        """Execute a full job lifecycle.
+# --------------- Lease helpers ---------------
 
-        chunk_executor(job_id, chunk_index, chunk_text) -> AnalyzeResponse
-          A callable that processes one chunk and returns the analysis result.
-          This is typically backed by the LLM or a mock for testing.
+def _now() -> float:
+    return time.time()
 
-        Returns {"status": str, "result_set_id": str|None, "version_no": int|None}.
-        """
-        conn = self._get_conn()
+
+# --------------- Claim loop ---------------
+
+async def _claim_loop(get_db_fn: Callable, worker_id: str, shutdown: asyncio.Event):
+    """Main loop: poll for claimable jobs and process them."""
+    while not shutdown.is_set():
         try:
-            repo = JobRepository(conn)
-
-            # 1. Claim the job
-            if not repo.claim_job(job_id, self._worker):
-                return {"status": "claim_failed", "result_set_id": None, "version_no": None}
-
-            # 2. Get job info
-            job = repo.get_job(job_id)
-            if not job:
-                return {"status": "not_found", "result_set_id": None, "version_no": None}
-
-            project_id = job["project_id"]
-            total_chunks = job["total_chunks"]
-            chunk_size = job.get("options_json", "{}")
-            if isinstance(chunk_size, str):
-                try:
-                    opts = json.loads(chunk_size)
-                    chunk_size = opts.get("chunk_size", 0)
-                except (json.JSONDecodeError, TypeError):
-                    chunk_size = 0
-
-            # 3. Process each pending chunk
-            pending = repo.get_pending_chunks(job_id)
-            for chunk_idx in pending:
-                # Renew lease periodically
-                repo.renew_lease(job_id, self._worker)
-
-                try:
-                    response = chunk_executor(job_id, chunk_idx, "")
-                    if response is not None:
-                        merge_chunk_into_drafts(conn, job_id, chunk_idx, response)
-                        repo.mark_chunk(job_id, chunk_idx, "succeeded")
-                    else:
-                        repo.mark_chunk(job_id, chunk_idx, "succeeded")
-                except Exception as e:
-                    repo.mark_chunk(
-                        job_id, chunk_idx, "failed",
-                        error_code=type(e).__name__,
-                        error_message=str(e)[:300],
-                    )
-
-                conn.commit()
-
-            # 4. Publish results atomically
-            return self._publish_results(conn, job_id, project_id, job)
-
-        except Exception as e:
-            # Mark job as failed on unexpected error
+            conn = get_db_fn()
             try:
-                repo = JobRepository(conn)
-                repo.update_status(
-                    job_id, "failed",
-                    finished_at=_now_iso(),
-                    error_code=type(e).__name__,
-                    error_message=str(e)[:300],
+                job_id = repo.claim_expired_job(conn, worker_id, DEFAULT_LEASE_SECONDS)
+                if job_id:
+                    conn.commit()
+                    await _run_job(get_db_fn, job_id, worker_id, shutdown)
+            finally:
+                conn.close()
+        except Exception:
+            logger.exception("Error in claim loop")
+        try:
+            await asyncio.wait_for(shutdown.wait(), timeout=CLAIM_INTERVAL)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _run_job(
+    get_db_fn: Callable,
+    job_id: str,
+    worker_id: str,
+    shutdown: asyncio.Event,
+):
+    """Process all pending chunks for a job, respecting pause/cancel signals."""
+    lease_task = asyncio.create_task(
+        _lease_renewal_loop(get_db_fn, job_id, worker_id, shutdown)
+    )
+    try:
+        await _process_all_chunks(get_db_fn, job_id, worker_id, shutdown)
+    finally:
+        lease_task.cancel()
+        try:
+            await lease_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def _lease_renewal_loop(
+    get_db_fn: Callable,
+    job_id: str,
+    worker_id: str,
+    shutdown: asyncio.Event,
+):
+    """Renew the lease every RENEWAL_INTERVAL seconds."""
+    while not shutdown.is_set():
+        try:
+            await asyncio.wait_for(shutdown.wait(), timeout=RENEWAL_INTERVAL)
+        except asyncio.TimeoutError:
+            pass
+        if shutdown.is_set():
+            break
+        try:
+            conn = get_db_fn()
+            try:
+                repo.renew_lease(conn, job_id, worker_id, DEFAULT_LEASE_SECONDS)
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            logger.warning("Lease renewal failed for job %s", job_id)
+
+
+async def _process_all_chunks(
+    get_db_fn: Callable,
+    job_id: str,
+    worker_id: str,
+    shutdown: asyncio.Event,
+):
+    """Process pending chunks one at a time, checking job status between them."""
+    while not shutdown.is_set():
+        # Check job status
+        conn = get_db_fn()
+        try:
+            job = repo.get_job(conn, job_id)
+        finally:
+            conn.close()
+
+        if not job:
+            return
+        status = job["status"]
+
+        if status == "cancelled":
+            return
+
+        if status == "pausing":
+            # Write checkpoint and transition to paused
+            _write_pause_checkpoint(get_db_fn, job_id)
+            return
+
+        if status not in ("running",):
+            return
+
+        # Get next pending chunk
+        conn = get_db_fn()
+        try:
+            pending = repo.get_pending_chunks(conn, job_id)
+        finally:
+            conn.close()
+
+        if not pending:
+            # No more chunks — check if there are failed chunks
+            conn = get_db_fn()
+            try:
+                failed = repo.get_failed_chunks(conn, job_id)
+            finally:
+                conn.close()
+            if failed:
+                # Partial success
+                repo.update_job_status(conn, job_id, "partial", finished_at=repo._now_iso())
+                conn.commit()
+            else:
+                # All succeeded
+                repo.update_job_status(conn, job_id, "succeeded", finished_at=repo._now_iso())
+                conn.commit()
+            return
+
+        chunk = pending[0]
+        chunk_id = chunk["id"]
+
+        # Mark chunk as running
+        conn = get_db_fn()
+        try:
+            repo.update_chunk_status(conn, chunk_id, "running")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Process the chunk (model call does NOT hold DB write transaction)
+        try:
+            result = await _process_chunk(get_db_fn, job_id, chunk)
+
+            # Parse + schema validate: only then commit
+            conn = get_db_fn()
+            try:
+                repo.update_chunk_status(conn, chunk_id, "succeeded", result=result)
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.exception("Chunk %s failed for job %s", chunk_id, job_id)
+            conn = get_db_fn()
+            try:
+                repo.update_chunk_status(
+                    conn, chunk_id, "failed",
+                    error=str(e)[:500],
+                    retry_count=chunk.get("retry_count", 0) + 1,
                 )
                 conn.commit()
-            except Exception:
-                pass
-            return {"status": "failed", "result_set_id": None, "version_no": None}
+            finally:
+                conn.close()
 
-    def _publish_results(self, conn: sqlite3.Connection, job_id: str,
-                         project_id: str, job: dict) -> dict:
-        """Publish results in a single transaction."""
+
+def _write_pause_checkpoint(get_db_fn: Callable, job_id: str):
+    """Write a checkpoint and transition to paused."""
+    conn = get_db_fn()
+    try:
+        counts = repo.count_chunks_by_status(conn, job_id)
+        checkpoint = {
+            "succeeded": counts["succeeded"],
+            "failed": counts["failed"],
+            "pending": counts["pending"],
+            "timestamp": _now(),
+        }
+        repo.set_checkpoint(conn, job_id, checkpoint)
+        repo.update_job_status(conn, job_id, "paused")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# --------------- Graceful shutdown ---------------
+
+async def stop_runner():
+    """Graceful shutdown: stop claim, wait current chunk max SHUTDOWN_WAIT_MAX, write checkpoint."""
+    global _runner_task, _shutdown_event
+    if _shutdown_event:
+        _shutdown_event.set()
+    if _runner_task:
         try:
-            # BEGIN IMMEDIATE is handled by the connection's isolation_level
-            # (which is None, meaning autocommit; we need explicit BEGIN)
-            conn.execute("BEGIN IMMEDIATE")
+            await asyncio.wait_for(_runner_task, timeout=SHUTDOWN_WAIT_MAX)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+        _runner_task = None
+    _shutdown_event = None
 
-            opts = {}
-            try:
-                opts = json.loads(job.get("options_json", "{}"))
-            except (json.JSONDecodeError, TypeError):
-                pass
 
-            result = publish_result(
-                conn, job_id, project_id,
-                profile=job.get("profile", "default"),
-                model_id=job.get("model_id", ""),
-                prompt_version=job.get("prompt_version", ""),
-                input_hash=job.get("input_hash", ""),
-                chunk_size=opts.get("chunk_size", 0),
-                total_chunks=job.get("total_chunks", 0),
-            )
+# --------------- Startup ---------------
 
-            conn.commit()
-            return result
+async def start_runner(get_db_fn: Callable):
+    """Start the background claim loop. Call from FastAPI lifespan."""
+    global _runner_task, _shutdown_event, _get_db, _worker_id
+    _get_db = get_db_fn
+    _worker_id = f"worker-{secrets.token_hex(8)}"
+    _shutdown_event = asyncio.Event()
+    _runner_task = asyncio.create_task(_claim_loop(get_db_fn, _worker_id, _shutdown_event))
 
-        except QualityGateError as e:
-            conn.rollback()
-            # Quality gate failure: mark as failed, don't pollute previous result
-            repo = JobRepository(conn)
-            repo.update_status(
-                job_id, "failed",
-                finished_at=_now_iso(),
-                error_code=e.code,
-                error_message=e.message,
-            )
-            conn.commit()
-            return {"status": "failed", "result_set_id": None, "version_no": None}
 
-        except Exception as e:
-            conn.rollback()
-            repo = JobRepository(conn)
-            repo.update_status(
-                job_id, "failed",
-                finished_at=_now_iso(),
-                error_code="PUBLISH_ERROR",
-                error_message=str(e)[:300],
-            )
-            conn.commit()
-            return {"status": "failed", "result_set_id": None, "version_no": None}
+def is_running() -> bool:
+    """Return True if the runner is currently active."""
+    return _runner_task is not None and not _runner_task.done()
