@@ -6,7 +6,6 @@ by FastAPI / Starlette / TestClient is torn down when the request returns;
 long-running tasks scheduled there get cancelled).
 
 Public surface (called from main.py):
-  - configure(...)                      # inject dependencies at startup
   - init_tasks_schema(conn)             # CREATE TABLE tasks
   - mark_stale_tasks_interrupted()      # boot hook
   - cancel_tasks_for_project(pid)       # delete-project hook
@@ -21,7 +20,8 @@ Concurrency contract:
   Three consecutive 429/503 -> degraded=True, effective=1 (permanent for that
   task). Recovery only on a fresh task.
 
-Dependencies are injected via configure() at startup (not via "import main").
+This module never imports main at import time; it imports main lazily inside
+functions so unit tests can monkeypatch main._analyze_with_llm.
 """
 
 import asyncio
@@ -30,48 +30,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional
-
-import analysis_core
-
-
-# ==================== Injected dependencies ====================
-# Set by main.py at startup via configure().  Tests can override individual
-# entries for isolation.
-
-_get_db: Optional[Callable] = None
-_analyze_with_llm: Optional[Callable] = None   # async fn(AnalyzeRequest) -> AnalyzeResponse
-_lookup_llm_model: Optional[Callable] = None    # fn(model_id) -> dict
-_project_text_or_404: Optional[Callable] = None # fn(pid) -> str
-_llm_request_timeout: float = 120.0
-
-
-def configure(
-    get_db: Callable,
-    analyze_with_llm: Callable,
-    lookup_llm_model: Callable,
-    project_text_or_404: Callable,
-    llm_request_timeout: float = 120.0,
-):
-    """Inject dependencies.  Called once by main.py at startup."""
-    global _get_db, _analyze_with_llm, _lookup_llm_model
-    global _project_text_or_404, _llm_request_timeout
-    _get_db = get_db
-    _analyze_with_llm = analyze_with_llm
-    _lookup_llm_model = lookup_llm_model
-    _project_text_or_404 = project_text_or_404
-    _llm_request_timeout = llm_request_timeout
-
-
-@dataclass
-class _ChunkRequest:
-    """Lightweight request object matching the interface expected by _analyze_with_llm."""
-    model_id: str
-    system_prompt: str
-    text: str
-    chunk_index: int = 0
-    chunk_size: int = 0
-    chunk_chapter: str = ""
+from typing import Any, Iterable, Optional
 
 
 # -------- Constants --------
@@ -241,14 +200,25 @@ def init_tasks_schema(conn):
 
 
 def mark_stale_tasks_interrupted():
-    """Backend boot: queued/running/paused -> interrupted."""
-    conn = _get_db()
+    """Backend boot: queued/running/paused -> interrupted.
+    Task 12: also marks stale analysis_jobs as failed."""
+    import main
+    conn = main.get_db()
     try:
         conn.execute(
             "UPDATE tasks SET status='interrupted', updated_at=? "
             "WHERE status IN ('queued','running','paused')",
             (now_iso(),),
         )
+        # Task 12: also mark stale analysis_jobs
+        try:
+            conn.execute(
+                "UPDATE analysis_jobs SET status='failed', error_message='interrupted by restart', updated_at=? "
+                "WHERE status IN ('queued','running','pausing','paused')",
+                (now_iso(),),
+            )
+        except Exception:
+            pass  # analysis_jobs table may not exist
         conn.commit()
     finally:
         conn.close()
@@ -257,7 +227,8 @@ def mark_stale_tasks_interrupted():
 # -------- DB helpers --------
 
 def fetch_task_row(task_id):
-    conn = _get_db()
+    import main
+    conn = main.get_db()
     try:
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         return dict(row) if row else None
@@ -268,7 +239,8 @@ def fetch_task_row(task_id):
 def update_task_progress(task_id, completed, success_count, failed_count,
                          failed_indexes, rate_limit_count=None, degraded=None,
                          last_completed=None):
-    conn = _get_db()
+    import main
+    conn = main.get_db()
     try:
         sets = ["completed=?", "success_count=?", "failed_count=?",
                 "failed_indexes=?", "last_completed=?", "updated_at=?"]
@@ -287,13 +259,28 @@ def update_task_progress(task_id, completed, success_count, failed_count,
             f"UPDATE tasks SET {', '.join(sets)} WHERE id=?",
             params,
         )
+        # Task 12: also update analysis_jobs.completed_chunks
+        try:
+            row_db = conn.execute(
+                "SELECT project_id FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            if row_db:
+                conn.execute(
+                    """UPDATE analysis_jobs SET completed_chunks=?, updated_at=?
+                       WHERE project_id=? AND status='running'
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (completed, now_iso(), row_db["project_id"]),
+                )
+        except Exception:
+            pass  # analysis_jobs table may not exist yet
         conn.commit()
     finally:
         conn.close()
 
 
 def update_task_status(task_id, status, started_at=None, finished_at=None, error=None):
-    conn = _get_db()
+    import main
+    conn = main.get_db()
     try:
         sets = ["status=?", "updated_at=?"]
         params = [status, now_iso()]
@@ -312,30 +299,14 @@ def update_task_status(task_id, status, started_at=None, finished_at=None, error
             params,
         )
         conn.commit()
-
-        # Task 13: emit job.state_changed event (index-only, no secrets).
-        try:
-            from services.job_service import emit_job_state_change
-            row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-            if row:
-                emit_job_state_change(
-                    conn, task_id,
-                    project_id=row["project_id"],
-                    kind=row["kind"],
-                    status=status,
-                    completed=row["completed"],
-                    total_chunks=row["total_chunks"],
-                )
-                conn.commit()
-        except Exception:
-            pass  # event emission must not break the main flow
     finally:
         conn.close()
 
 
 def list_tasks_for_project(pid):
     """List all tasks for a project."""
-    conn = _get_db()
+    import main
+    conn = main.get_db()
     try:
         rows = conn.execute(
             "SELECT * FROM tasks WHERE project_id=? ORDER BY created_at DESC",
@@ -361,8 +332,12 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
     cancel us. Uses a single deque (no asyncio.Queue) guarded by a lock to
     avoid consumer races when concurrency is high.
     """
+    import main
+    AnalyzeRequest = main.AnalyzeRequest
+    _analyze_with_llm = main._analyze_with_llm
+    _get_chapter_for_chunk = main._get_chapter_for_chunk
     if llm_request_timeout is None:
-        llm_request_timeout = _llm_request_timeout
+        llm_request_timeout = main.LLM_REQUEST_TIMEOUT
 
     runner = RUNNERS.get(task_id)
     if not runner:
@@ -439,8 +414,10 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                     should_count = [True]  # mutable: 透传到 finally
                     try:
                         chunk_text = project_text[idx * chunk_size : (idx + 1) * chunk_size]
-                        chapter = analysis_core.get_chapter_for_chunk(idx, chunk_size, ranges) or ""
+                        chapter = _get_chapter_for_chunk(idx, chunk_size, ranges) or ""
                         result = await _process_chunk(
+                            AnalyzeRequest,
+                            _analyze_with_llm,
                             idx, chunk_size, chunk_text, chapter,
                             llm_model_id, system_prompt,
                             llm_request_timeout,
@@ -569,7 +546,8 @@ def _finalize(task_id, runner, failed_count):
         if retry_targets:
             # 重置 DB 失败态、保留累计进度
             try:
-                conn = _get_db()
+                import main as _main
+                conn = _main.get_db()
                 try:
                     conn.execute(
                         "UPDATE tasks SET failed_indexes='[]', failed_count=0, error='', updated_at=? WHERE id=?",
@@ -583,8 +561,8 @@ def _finalize(task_id, runner, failed_count):
                 runner.auto_restart_count += 1
                 update_task_status(task_id, "running")
                 # 重读 project_text / ranges
-                project_text = _project_text_or_404(row["project_id"])
-                ranges = analysis_core.detect_chapter_ranges(project_text)
+                project_text = _main._project_text_or_404(row["project_id"])
+                ranges = _main._detect_chapter_ranges(project_text)
                 print(f"info: task {task_id} auto-restart {runner.auto_restart_count}/{MAX_TASK_AUTO_RESTARTS}, retrying {len(retry_targets)} failed chunks", flush=True)
                 # 复用同一 RunnerState，新提交 run_task（仅跑失败切片）
                 submit_run_task(
@@ -610,17 +588,49 @@ def _finalize(task_id, runner, failed_count):
                 # 走正常 finalize 收尾
     
     update_task_status(task_id, status, finished_at=now_iso())
+
+    # Task 12: update analysis_jobs to reflect final status
+    try:
+        import main
+        conn = main.get_db()
+        try:
+            row_db = conn.execute(
+                "SELECT project_id FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            if row_db:
+                # Map task status to job status
+                job_status_map = {
+                    "completed": "succeeded",
+                    "failed": "failed",
+                    "cancelled": "cancelled",
+                    "interrupted": "failed",
+                }
+                job_status = job_status_map.get(status, status)
+                now = now_iso()
+                conn.execute(
+                    """UPDATE analysis_jobs SET status=?, finished_at=?, updated_at=?
+                       WHERE project_id=? AND status='running'
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (job_status, now, now, row_db["project_id"]),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"warn: _finalize analysis_jobs update failed: {e}", flush=True)
+
     RUNNERS.pop(task_id, None)
 
 
-async def _process_chunk(idx, chunk_size, chunk_text, chapter,
+async def _process_chunk(AnalyzeRequestCls, _analyze_with_llm,
+                         idx, chunk_size, chunk_text, chapter,
                          llm_model_id, system_prompt, llm_request_timeout):
     """Slice text, call _analyze_with_llm. Return {ok, response, status_code}."""
     if not chunk_text:
         return {"ok": True, "response": None, "status_code": 200}
-    sliced, chapter = analysis_core.build_chunk_prompt(chunk_text, chapter)
-    # Build a simple request object matching the interface expected by _analyze_with_llm
-    req = _ChunkRequest(
+    prefix = f"[current chapter:{chapter}]" if chapter else "[current chapter:unknown]"
+    sliced = f"{prefix}\n{chunk_text}"
+    req = AnalyzeRequestCls(
         model_id=llm_model_id,
         system_prompt=system_prompt,
         text=sliced,
@@ -662,6 +672,7 @@ async def _process_chunk(idx, chunk_size, chunk_text, chapter,
 
 def _persist_result_helper():
     """Closure that writes nodes/edges into the DB."""
+    import main
 
     def _persist(pid, data, fallback_chapter):
         if data is None:
@@ -670,7 +681,7 @@ def _persist_result_helper():
         edges = getattr(data, "edges", None) or []
         if not nodes and not edges:
             return
-        conn = _get_db()
+        conn = main.get_db()
         try:
             node_id_map = {}
             label_of = {}
@@ -741,7 +752,7 @@ def _persist_result_helper():
                         params,
                     )
                 else:
-                    src, tgt = analysis_core.canonical_direction(source, target, label_of)
+                    src, tgt = main._canonical_direction(source, target, label_of)
                     eid = f"edge_{secrets.token_hex(8)}"
                     conn.execute(
                         "INSERT INTO edges (id, source, target, label, project_id, chapter, occurrence) VALUES (?,?,?,?,?,?,?)",
@@ -770,7 +781,38 @@ def _clear_event_threadsafe(loop, event: asyncio.Event):
 
 
 def submit_run_task(**kwargs):
-    """Schedule run_task on the background loop; returns the Future."""
+    """Schedule run_task on the background loop; returns the Future.
+
+    Task 12: also updates analysis_jobs status to 'running' when the task starts,
+    and creates chunk records. Delegates to job_runner for job claiming when available.
+    """
+    task_id = kwargs.get("task_id")
+    pid = kwargs.get("pid")
+    total_chunks = kwargs.get("total_chunks") or len(kwargs.get("chunk_indexes") or [])
+
+    # Task 12: update the analysis_jobs record to running
+    try:
+        import main
+        conn = main.get_db()
+        try:
+            # Find the latest queued job for this project
+            row = conn.execute(
+                "SELECT id FROM analysis_jobs WHERE project_id=? AND status='queued' "
+                "ORDER BY created_at DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            if row:
+                now = now_iso()
+                conn.execute(
+                    "UPDATE analysis_jobs SET status='running', started_at=?, updated_at=? WHERE id=?",
+                    (now, now, row["id"]),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"warn: submit_run_task analysis_jobs update failed: {e}", flush=True)
+
     bg = get_background_loop()
     coro = run_task(**kwargs)
     return bg.submit(coro)
@@ -786,6 +828,7 @@ def retry_failed_chunks(task_id):
     failed chunks via submit_run_task(retry_indexes=...).
     Returns the sorted retry target chunk indexes.
     """
+    import main
     row = fetch_task_row(task_id)
     if not row:
         raise KeyError(task_id)
@@ -813,7 +856,7 @@ def retry_failed_chunks(task_id):
             _set_event_threadsafe(runner.loop, runner.pause_event)
             update_task_status(task_id, "running")
         runner.extra_pending.extend(retry_targets)
-        conn = _get_db()
+        conn = main.get_db()
         try:
             conn.execute(
                 "UPDATE tasks SET failed_indexes='[]', failed_count=0, error='', updated_at=? WHERE id=?",
@@ -825,10 +868,10 @@ def retry_failed_chunks(task_id):
         return retry_targets
 
     # failed/interrupted (RUNNERS absent): re-submit a fresh worker pool.
-    project_text = _project_text_or_404(row["project_id"])
-    ranges = analysis_core.detect_chapter_ranges(project_text)
+    project_text = main._project_text_or_404(row["project_id"])
+    ranges = main._detect_chapter_ranges(project_text)
 
-    conn = _get_db()
+    conn = main.get_db()
     try:
         conn.execute(
             "UPDATE tasks SET failed_indexes='[]', failed_count=0, status='running', "
@@ -927,7 +970,8 @@ def set_task_concurrency(task_id, new_concurrency):
             return False
         runner.concurrency = n
         runner.effective_concurrency = n
-    conn = _get_db()
+    import main
+    conn = main.get_db()
     try:
         conn.execute(
             "UPDATE tasks SET concurrency=?, updated_at=? WHERE id=?",
@@ -940,7 +984,8 @@ def set_task_concurrency(task_id, new_concurrency):
 
 
 def cancel_tasks_for_project(pid):
-    """Called from delete_proj before FK CASCADE removes rows."""
+    """Called from delete_proj before FK CASCADE removes rows.
+    Task 12: also cancels analysis_jobs."""
     count = 0
     for tid, runner in list(RUNNERS.items()):
         if runner.project_id != pid:
@@ -949,13 +994,23 @@ def cancel_tasks_for_project(pid):
         _set_event_threadsafe(runner.loop, runner.cancel_event)
         RUNNERS.pop(tid, None)
         count += 1
-    conn = _get_db()
+    import main
+    conn = main.get_db()
     try:
         cur = conn.execute(
             "UPDATE tasks SET status='cancelled', finished_at=?, updated_at=? "
             "WHERE project_id=? AND status IN ('queued','running','paused','interrupted')",
             (now_iso(), now_iso(), pid),
         )
+        # Task 12: also cancel analysis_jobs
+        try:
+            conn.execute(
+                "UPDATE analysis_jobs SET status='cancelled', finished_at=?, updated_at=? "
+                "WHERE project_id=? AND status IN ('queued','running','pausing','paused')",
+                (now_iso(), now_iso(), pid),
+            )
+        except Exception:
+            pass  # analysis_jobs table may not exist
         conn.commit()
         count += cur.rowcount
     finally:

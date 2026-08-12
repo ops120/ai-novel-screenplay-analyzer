@@ -64,28 +64,9 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
-from contextlib import asynccontextmanager
-import job_runner
-from repositories.jobs import init_jobs_schema
-from api_v1.router import router as v1_router
+import platform_service
 
-
-@asynccontextmanager
-async def lifespan(app):
-    # Startup: start the background job runner
-    await job_runner.start_runner(get_db)
-    yield
-    # Shutdown: stop the runner gracefully
-    await job_runner.stop_runner()
-
-
-app = FastAPI(lifespan=lifespan)
-app.include_router(v1_router, prefix="/api/v1")
-
-# Include the clients router directly (it has its own /api/clients prefix,
-# so it must NOT be nested under /api/v1 to avoid /api/v1/api/clients)
-from api_v1.clients import router as _clients_router
-app.include_router(_clients_router)
+app = FastAPI()
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -290,12 +271,6 @@ def init_db():
             ("ALTER TABLE edges ADD COLUMN occurrence INTEGER NOT NULL DEFAULT 1", 'edges.occurrence'),
             # v26：旧库（v25 之前）没有 description 列；给已存在的 projects 表加列。
             ("ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT ''", 'projects.description'),
-            # Task 6: project CRUD with soft-archive, cursor pagination, external_ref.
-            ("ALTER TABLE projects ADD COLUMN external_ref TEXT", 'projects.external_ref'),
-            ("ALTER TABLE projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0", 'projects.revision'),
-            ("ALTER TABLE projects ADD COLUMN created_at TEXT NOT NULL DEFAULT ''", 'projects.created_at'),
-            ("ALTER TABLE projects ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''", 'projects.updated_at'),
-            ("ALTER TABLE projects ADD COLUMN archived_at TEXT", 'projects.archived_at'),
         ]:
             try:
                 conn.execute(ddl)
@@ -347,26 +322,6 @@ def init_db():
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
 
-        # Task 7: source versions and chapter boundaries (must run before platform_schema
-        # to create source_versions table with the correct columns).
-        from repositories.sources import init_sources_schema
-        init_sources_schema(conn)
-
-        # Task 9: durable AnalysisJob tables (schema owned by repositories.jobs).
-        init_jobs_schema(conn)
-
-        # Task 5: client pairing and API tokens.
-        from repositories.clients import init_clients_schema
-        init_clients_schema(conn)
-
-        # Idempotency records for safe replay.
-        from repositories.idempotency import init_idempotency_schema
-        init_idempotency_schema(conn)
-
-        # v30: platform schema (result sets, evidence, events, etc.).
-        from platform_schema import init_platform_schema
-        init_platform_schema(conn)
-
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
             id TEXT PRIMARY KEY,
@@ -377,6 +332,17 @@ def init_db():
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
             UNIQUE (project_id, alias_label)
         )''')
+
+        # Task 12: platform tables (analysis_jobs, source versions, result sets, etc.)
+        platform_service.init_platform_schema(conn)
+
+        # Task 12: add archived_at column to projects for soft delete
+        try:
+            conn.execute("ALTER TABLE projects ADD COLUMN archived_at TEXT")
+            print("✅ Task 12: added projects.archived_at", flush=True)
+        except sqlite3.OperationalError as e:
+            if 'duplicate column' not in str(e).lower():
+                raise
 
 
         # ---------- v9.1-Fix-2：启动自检（PRAGMA 实际值，不是「我们设过了」） ----------
@@ -944,6 +910,7 @@ def list_projs():
     try:
         # 项目库卡片需要与项目详情中的可见图谱保持一致：边的统计排除
         # source/target 不存在的孤立边，避免列表数字与详情数字不一致。
+        # Task 12: filter out archived projects.
         rows = conn.execute("""
             SELECT
                 p.*,
@@ -990,8 +957,9 @@ def add_proj(p: ProjectIn):
     conn = get_db()
     try:
         # v20.2：应用层重名检查（避免并发同时插入同名）
+        # Task 12: ignore archived projects in duplicate check
         existing = conn.execute(
-            "SELECT id FROM projects WHERE name = ?", (name,)
+            "SELECT id FROM projects WHERE name = ? AND archived_at IS NULL", (name,)
         ).fetchone()
         if existing is not None:
             raise HTTPException(
@@ -1012,18 +980,26 @@ def add_proj(p: ProjectIn):
 
 @app.delete("/api/projects/{pid}")
 def delete_proj(pid: str):
-    """Soft-archive: sets archived_at, bumps revision.
-    Does NOT physically delete nodes, edges, or project_text.
-    """
-    # v27: cancel running engine tasks first.
+    """Task 12: soft archive (set archived_at) instead of hard delete.
+    Fix-3：兼容旧 hex ID 与新 22 字符 ID。"""
+    # v27: cancel running engine tasks first; FK CASCADE will clean tasks rows.
     try:
         task_engine.cancel_tasks_for_project(pid)
     except Exception as _e:
         print(f"warn: cancel_tasks_for_project({pid}) failed: {_e}", flush=True)
     conn = get_db()
     try:
-        from repositories.projects import soft_archive_project
-        soft_archive_project(conn, pid)
+        # Task 12: soft archive instead of hard delete
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        cur = conn.execute(
+            "UPDATE projects SET archived_at=? WHERE id=? AND archived_at IS NULL",
+            (now_iso, pid),
+        )
+        if cur.rowcount == 0:
+            # Already archived or doesn't exist
+            exists = conn.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail={"error": "project_not_found"})
         conn.commit()
     finally:
         conn.close()
@@ -1041,9 +1017,10 @@ def rename_proj(pid: str, p: ProjectIn):
     conn = get_db()
     try:
         # v20.2：仅当 name 非空且发生改名时检查重名
+        # Task 12: ignore archived projects in duplicate check
         if name:
             existing = conn.execute(
-                "SELECT id FROM projects WHERE name = ? AND id != ?", (name, pid)
+                "SELECT id FROM projects WHERE name = ? AND id != ? AND archived_at IS NULL", (name, pid)
             ).fetchone()
             if existing is not None:
                 raise HTTPException(
@@ -1069,8 +1046,24 @@ def rename_proj(pid: str, p: ProjectIn):
 
 @app.get("/api/projects/{pid}/data")
 def get_data(pid: str):
+    """Task 12: if project_result_heads exists, read from ResultSet; else fallback to old tables."""
     conn = get_db()
     try:
+        # Task 12: check for platform result set first
+        result_set_id = platform_service.get_current_result_set_id(conn, pid)
+        if result_set_id:
+            result = platform_service.result_set_to_nodes_edges(conn, result_set_id)
+            nodes = result["nodes"]
+            edges = result["edges"]
+            alias_rows = [dict(r) for r in conn.execute(
+                "SELECT id, alias_label, main_label FROM node_aliases WHERE project_id=?", (pid,)).fetchall()]
+            # Apply aliases to ResultSet data too
+            node_ids = {n['id'] for n in nodes}
+            valid_edges = [e for e in edges if e['source'] in node_ids and e['target'] in node_ids]
+            nodes, edges = _apply_aliases(nodes, valid_edges, alias_rows)
+            return {"nodes": nodes, "edges": edges, "aliases": alias_rows}
+
+        # Fallback: old tables
         nodes = [dict(r) for r in conn.execute("SELECT * FROM nodes WHERE project_id=?", (pid,)).fetchall()]
         edges = [dict(r) for r in conn.execute("SELECT * FROM edges WHERE project_id=?", (pid,)).fetchall()]
         alias_rows = [dict(r) for r in conn.execute(
@@ -1106,6 +1099,7 @@ def put_project_text(pid: str, body: ProjectTextIn):
     - 64MB 字节上限（与 task-progress 通道一致；中文 UTF-8 ≈ 2200w 字符）
     - 若项目不存在 → 404（FK 不会静默吃掉，由路由显式校验）
     - 重复 PUT：覆盖式 UPSERT
+    Task 12：同时追加 source version（平台不可变正文版本）。
     """
     conn = get_db()
     try:
@@ -1118,6 +1112,7 @@ def put_project_text(pid: str, body: ProjectTextIn):
                 "message": f"项目 {pid!r} 不存在",
             })
         chars = len(body.text)
+        # Legacy: update project_text projection
         conn.execute('''
             INSERT INTO project_text (project_id, text, encoding, chars, updated_at)
             VALUES (?, ?, ?, ?, ?)
@@ -1127,11 +1122,11 @@ def put_project_text(pid: str, body: ProjectTextIn):
                 chars=excluded.chars,
                 updated_at=excluded.updated_at
         ''', (pid, body.text, body.encoding or "utf-8", chars, int(time.time() * 1000)))
-
-        # Bridge: also create a source + source version in the v1 sources system.
-        from services.source_service import create_source_and_version
-        create_source_and_version(conn, pid, body.text)
-
+        # Task 12: also append immutable source version
+        try:
+            platform_service.append_source_version(conn, pid, body.text, body.encoding or "utf-8")
+        except Exception as e:
+            print(f"warn: append_source_version failed: {e}", flush=True)
         conn.commit()
     finally:
         conn.close()
@@ -2451,9 +2446,12 @@ def _task_row_to_dict(row):
 
 
 def _ensure_project_exists(pid: str):
+    """Task 12: also checks archived_at IS NULL (soft-deleted projects don't exist)."""
     conn = get_db()
     try:
-        row = conn.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone()
+        row = conn.execute(
+            "SELECT 1 FROM projects WHERE id=? AND archived_at IS NULL", (pid,)
+        ).fetchone()
     finally:
         conn.close()
     if not row:
@@ -2467,18 +2465,29 @@ def _ensure_project_exists(pid: str):
 async def create_task_endpoint(pid: str, body: TaskCreateIn):
     """Create a new analysis task and launch the engine.
 
+    Task 12: also creates an analysis_jobs record and checks for v1 job conflicts.
     409 if any task in queued/running/paused exists for the project.
     """
     _ensure_project_exists(pid)
 
-    # 409: existing active task for this project.
     conn = get_db()
     try:
+        # 409: existing active task for this project (check first for backward compat).
         existing = conn.execute(
             "SELECT id, status FROM tasks WHERE project_id=? "
             "AND status IN ('queued','running','paused') LIMIT 1",
             (pid,),
         ).fetchone()
+
+        # Task 12: cross-execution guard (only if no existing legacy task)
+        if not existing:
+            try:
+                platform_service.check_no_conflicting_execution(conn, pid, source="legacy")
+            except ValueError as e:
+                raise HTTPException(status_code=409, detail={
+                    "status": "error", "error": "conflicting_execution",
+                    "message": str(e),
+                })
     finally:
         conn.close()
     if existing:
@@ -2596,6 +2605,15 @@ async def create_task_endpoint(pid: str, body: TaskCreateIn):
                 now, now,
             ),
         )
+        # Task 12: also create analysis_jobs record (platform state)
+        try:
+            platform_service.create_analysis_job(
+                conn, pid, total_chunks=total_for_task,
+                model_id=body.llm_model_id,
+                options={"kind": kind, "task_id": task_id},
+            )
+        except Exception as e:
+            print(f"warn: create_analysis_job failed: {e}", flush=True)
         conn.commit()
     finally:
         conn.close()

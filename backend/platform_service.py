@@ -1,0 +1,486 @@
+"""Platform service layer: bridges old /api/* routes to platform state.
+
+Provides helper functions that old routes delegate to, maintaining backward-
+compatible response shapes while writing/reading from platform tables
+(analysis_jobs, source_versions, result_sets, project_result_heads).
+
+When platform tables don't exist yet (pre-migration), functions gracefully
+fall back to legacy tables.
+"""
+
+import json
+import secrets
+import time
+import hashlib
+
+
+# -------- Schema --------
+
+def init_platform_schema(conn):
+    """Create platform tables needed by Task 12. Called from init_db()."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS source_documents (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'manuscript',
+            title TEXT NOT NULL DEFAULT '',
+            external_ref TEXT,
+            created_at TEXT NOT NULL DEFAULT '',
+            archived_at TEXT,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS source_versions (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            version_no INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            raw_content_hash TEXT NOT NULL DEFAULT '',
+            external_revision_id TEXT,
+            normalization_json TEXT NOT NULL DEFAULT '{}',
+            char_count INTEGER NOT NULL DEFAULT 0,
+            byte_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (source_id) REFERENCES source_documents(id) ON DELETE CASCADE,
+            UNIQUE(source_id, version_no),
+            UNIQUE(source_id, content_hash)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS analysis_jobs (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued',
+            stage TEXT NOT NULL DEFAULT '',
+            profile TEXT NOT NULL DEFAULT '',
+            model_id TEXT NOT NULL DEFAULT '',
+            prompt_version TEXT NOT NULL DEFAULT '',
+            input_hash TEXT NOT NULL DEFAULT '',
+            options_json TEXT NOT NULL DEFAULT '{}',
+            external_ref TEXT,
+            result_set_id TEXT,
+            worker_id TEXT,
+            lease_expires_at TEXT,
+            error_code TEXT NOT NULL DEFAULT '',
+            error_message TEXT NOT NULL DEFAULT '',
+            warnings_json TEXT NOT NULL DEFAULT '[]',
+            total_chunks INTEGER NOT NULL DEFAULT 0,
+            completed_chunks INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT '',
+            started_at TEXT,
+            finished_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_analysis_jobs_project
+        ON analysis_jobs(project_id, status)
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS analysis_job_chunks (
+            job_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            input_hash TEXT NOT NULL DEFAULT '',
+            output_hash TEXT NOT NULL DEFAULT '',
+            error_code TEXT NOT NULL DEFAULT '',
+            error_message TEXT NOT NULL DEFAULT '',
+            started_at TEXT,
+            finished_at TEXT,
+            PRIMARY KEY (job_id, chunk_index),
+            FOREIGN KEY (job_id) REFERENCES analysis_jobs(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS result_sets (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            job_id TEXT,
+            version_no INTEGER NOT NULL,
+            origin TEXT NOT NULL DEFAULT 'analysis',
+            input_hash TEXT NOT NULL DEFAULT '',
+            profile TEXT NOT NULL DEFAULT '',
+            model_id TEXT,
+            prompt_version TEXT NOT NULL DEFAULT '',
+            coverage_json TEXT NOT NULL DEFAULT '{}',
+            warnings_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            UNIQUE(project_id, version_no)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS result_entities (
+            result_set_id TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            type TEXT NOT NULL DEFAULT '',
+            sect TEXT NOT NULL DEFAULT '',
+            first_chapter TEXT NOT NULL DEFAULT '',
+            confidence REAL NOT NULL DEFAULT 0.0,
+            evidence_level TEXT NOT NULL DEFAULT 'chapter_only',
+            PRIMARY KEY (result_set_id, entity_key),
+            FOREIGN KEY (result_set_id) REFERENCES result_sets(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS result_relationships (
+            result_set_id TEXT NOT NULL,
+            relationship_key TEXT NOT NULL,
+            source_key TEXT NOT NULL,
+            target_key TEXT NOT NULL,
+            raw_label TEXT NOT NULL DEFAULT '',
+            normalized_type TEXT NOT NULL DEFAULT '',
+            direction TEXT NOT NULL DEFAULT 'source_to_target',
+            confidence REAL NOT NULL DEFAULT 0.0,
+            evidence_level TEXT NOT NULL DEFAULT 'chapter_only',
+            PRIMARY KEY (result_set_id, relationship_key),
+            FOREIGN KEY (result_set_id) REFERENCES result_sets(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS project_result_heads (
+            project_id TEXT PRIMARY KEY,
+            result_set_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (result_set_id) REFERENCES result_sets(id)
+        )
+    """)
+
+
+# -------- Source version helpers --------
+
+def _now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+
+
+def _new_id(prefix=""):
+    return f"{prefix}{secrets.token_urlsafe(12)}"
+
+
+def _content_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def get_or_create_source_document(conn, project_id: str) -> str:
+    """Get or create a manuscript source_document for the project.
+    Returns source_document id."""
+    row = conn.execute(
+        "SELECT id FROM source_documents WHERE project_id=? AND kind='manuscript' AND archived_at IS NULL",
+        (project_id,),
+    ).fetchone()
+    if row:
+        return row["id"]
+    sid = _new_id("src_")
+    now = _now_iso()
+    conn.execute(
+        "INSERT INTO source_documents (id, project_id, kind, title, created_at) VALUES (?,?,?,?,?)",
+        (sid, project_id, "manuscript", "Imported Text", now),
+    )
+    return sid
+
+
+def append_source_version(conn, project_id: str, text: str, encoding: str = "utf-8") -> dict:
+    """Append an immutable source_version for the given text.
+    If the same content hash exists, returns the existing version (dedup).
+    Returns dict with version info."""
+    source_id = get_or_create_source_document(conn, project_id)
+    ch = _content_hash(text)
+
+    # Check for dedup
+    existing = conn.execute(
+        "SELECT id, version_no FROM source_versions WHERE source_id=? AND content_hash=?",
+        (source_id, ch),
+    ).fetchone()
+    if existing:
+        return {"id": existing["id"], "version_no": existing["version_no"], "deduplicated": True}
+
+    # Get next version_no
+    row = conn.execute(
+        "SELECT COALESCE(MAX(version_no), 0) AS max_v FROM source_versions WHERE source_id=?",
+        (source_id,),
+    ).fetchone()
+    next_v = (row["max_v"] if row else 0) + 1
+
+    vid = _new_id("sv_")
+    now = _now_iso()
+    char_count = len(text)
+    byte_count = len(text.encode("utf-8"))
+    conn.execute(
+        """INSERT INTO source_versions
+           (id, source_id, version_no, content, content_hash, char_count, byte_count, created_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (vid, source_id, next_v, text, ch, char_count, byte_count, now),
+    )
+    return {"id": vid, "version_no": next_v, "deduplicated": False}
+
+
+# -------- AnalysisJob helpers --------
+
+def create_analysis_job(conn, project_id: str, total_chunks: int,
+                        model_id: str = "", options: dict = None) -> str:
+    """Create an analysis_jobs record. Returns job id.
+    Also creates chunk records for tracking."""
+    job_id = _new_id("job_")
+    now = _now_iso()
+    options_json = json.dumps(options or {}, ensure_ascii=False)
+    conn.execute(
+        """INSERT INTO analysis_jobs
+           (id, project_id, status, model_id, options_json,
+            total_chunks, completed_chunks, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (job_id, project_id, "queued", model_id, options_json,
+         total_chunks, 0, now, now),
+    )
+    # Create chunk records
+    for i in range(total_chunks):
+        conn.execute(
+            "INSERT INTO analysis_job_chunks (job_id, chunk_index, status) VALUES (?,?,?)",
+            (job_id, i, "pending"),
+        )
+    return job_id
+
+
+def get_analysis_job(conn, job_id: str) -> dict:
+    """Get analysis_job as dict, or None."""
+    row = conn.execute("SELECT * FROM analysis_jobs WHERE id=?", (job_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_active_job_for_project(conn, project_id: str) -> dict:
+    """Get the active (queued/running/pausing/paused) job for a project, or None."""
+    row = conn.execute(
+        "SELECT * FROM analysis_jobs WHERE project_id=? AND status IN ('queued','running','pausing','paused') LIMIT 1",
+        (project_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def update_job_status(conn, job_id: str, status: str, **kwargs):
+    """Update analysis_jobs status and optional fields."""
+    sets = ["status=?", "updated_at=?"]
+    params = [status, _now_iso()]
+    for key in ("error_code", "error_message", "worker_id", "lease_expires_at",
+                "result_set_id", "completed_chunks", "started_at", "finished_at"):
+        if key in kwargs:
+            sets.append(f"{key}=?")
+            params.append(kwargs[key])
+    params.append(job_id)
+    conn.execute(f"UPDATE analysis_jobs SET {', '.join(sets)} WHERE id=?", params)
+
+
+def update_job_chunk(conn, job_id: str, chunk_index: int, status: str,
+                     error_message: str = "", output_hash: str = ""):
+    """Update a chunk's status in analysis_job_chunks."""
+    now = _now_iso()
+    finished_at = now if status in ("succeeded", "failed") else None
+    conn.execute(
+        """UPDATE analysis_job_chunks
+           SET status=?, attempts=attempts+1, error_message=?,
+               output_hash=?, finished_at=?
+           WHERE job_id=? AND chunk_index=?""",
+        (status, error_message, output_hash, finished_at, job_id, chunk_index),
+    )
+    # Update completed_chunks on the job
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM analysis_job_chunks WHERE job_id=? AND status IN ('succeeded','failed')",
+        (job_id,),
+    ).fetchone()
+    completed = row["cnt"] if row else 0
+    conn.execute(
+        "UPDATE analysis_jobs SET completed_chunks=?, updated_at=? WHERE id=?",
+        (completed, now, job_id),
+    )
+
+
+def get_job_chunks(conn, job_id: str) -> list:
+    """Get all chunks for a job."""
+    rows = conn.execute(
+        "SELECT * FROM analysis_job_chunks WHERE job_id=? ORDER BY chunk_index",
+        (job_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_job_progress(conn, project_id: str) -> dict:
+    """Get the latest job's progress for a project (for progress_repository adapter).
+    Returns None if no job exists."""
+    row = conn.execute(
+        """SELECT * FROM analysis_jobs
+           WHERE project_id=?
+           ORDER BY created_at DESC LIMIT 1""",
+        (project_id,),
+    ).fetchone()
+    if not row:
+        return None
+    row = dict(row)
+    # Get chunks info
+    chunks = get_job_chunks(conn, row["id"])
+    failed_chunks = [c for c in chunks if c["status"] == "failed"]
+    return {
+        "projectId": project_id,
+        "jobId": row["id"],
+        "status": row["status"],
+        "totalChunks": row["total_chunks"],
+        "completedChunks": row["completed_chunks"],
+        "failedCount": len(failed_chunks),
+        "modelId": row["model_id"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+        "startedAt": row["started_at"],
+        "finishedAt": row["finished_at"],
+        "errorMessage": row["error_message"],
+    }
+
+
+# -------- ResultSet helpers --------
+
+def publish_result_set(conn, project_id: str, job_id: str,
+                       entities: list, relationships: list) -> str:
+    """Publish a result set from completed job results. Returns result_set_id.
+    entities: list of dicts with {entity_key, name, type, sect, first_chapter}
+    relationships: list of dicts with {relationship_key, source_key, target_key, raw_label}
+    """
+    # Get next version_no
+    row = conn.execute(
+        "SELECT COALESCE(MAX(version_no), 0) AS max_v FROM result_sets WHERE project_id=?",
+        (project_id,),
+    ).fetchone()
+    next_v = (row["max_v"] if row else 0) + 1
+
+    rs_id = _new_id("rs_")
+    now = _now_iso()
+    conn.execute(
+        """INSERT INTO result_sets
+           (id, project_id, job_id, version_no, origin, created_at)
+           VALUES (?,?,?,?,?,?)""",
+        (rs_id, project_id, job_id, next_v, "analysis", now),
+    )
+
+    # Write entities
+    for e in entities:
+        conn.execute(
+            """INSERT OR REPLACE INTO result_entities
+               (result_set_id, entity_key, name, type, sect, first_chapter)
+               VALUES (?,?,?,?,?,?)""",
+            (rs_id, e.get("entity_key", ""), e.get("name", ""),
+             e.get("type", ""), e.get("sect", ""), e.get("first_chapter", "")),
+        )
+
+    # Write relationships
+    for r in relationships:
+        conn.execute(
+            """INSERT OR REPLACE INTO result_relationships
+               (result_set_id, relationship_key, source_key, target_key, raw_label)
+               VALUES (?,?,?,?,?)""",
+            (rs_id, r.get("relationship_key", ""), r.get("source_key", ""),
+             r.get("target_key", ""), r.get("raw_label", "")),
+        )
+
+    # Update project_result_heads
+    conn.execute(
+        """INSERT INTO project_result_heads (project_id, result_set_id, updated_at)
+           VALUES (?,?,?)
+           ON CONFLICT(project_id) DO UPDATE SET
+               result_set_id=excluded.result_set_id,
+               updated_at=excluded.updated_at""",
+        (project_id, rs_id, now),
+    )
+
+    # Update the job with result_set_id
+    conn.execute(
+        "UPDATE analysis_jobs SET result_set_id=?, updated_at=? WHERE id=?",
+        (rs_id, now, job_id),
+    )
+
+    return rs_id
+
+
+def get_current_result_set_id(conn, project_id: str) -> str:
+    """Get the current result_set_id for a project, or None."""
+    row = conn.execute(
+        "SELECT result_set_id FROM project_result_heads WHERE project_id=?",
+        (project_id,),
+    ).fetchone()
+    return row["result_set_id"] if row else None
+
+
+def result_set_to_nodes_edges(conn, result_set_id: str) -> dict:
+    """Convert a ResultSet to old nodes/edges shape.
+    Returns {"nodes": [...], "edges": [...]}"""
+    entities = conn.execute(
+        "SELECT * FROM result_entities WHERE result_set_id=?",
+        (result_set_id,),
+    ).fetchall()
+    relationships = conn.execute(
+        "SELECT * FROM result_relationships WHERE result_set_id=?",
+        (result_set_id,),
+    ).fetchall()
+
+    nodes = []
+    for e in entities:
+        nodes.append({
+            "id": e["entity_key"],
+            "label": e["name"],
+            "sect": e["sect"],
+            "chapter": e["first_chapter"],
+        })
+
+    edges = []
+    for r in relationships:
+        edges.append({
+            "id": r["relationship_key"],
+            "source": r["source_key"],
+            "target": r["target_key"],
+            "label": r["raw_label"],
+            "chapter": "",
+            "occurrence": 1,
+        })
+
+    return {"nodes": nodes, "edges": edges}
+
+
+# -------- Cross-execution guard --------
+
+def check_no_conflicting_execution(conn, project_id: str, source: str = "legacy"):
+    """Ensure no conflicting execution exists between old runner and v1 runner.
+
+    Args:
+        source: 'legacy' means old /api route is trying to run;
+                'v1' means v1 API is trying to submit a job.
+
+    Raises ValueError with a descriptive message if conflict exists.
+    """
+    if source == "legacy":
+        # Old route: check for active v1 job
+        job = get_active_job_for_project(conn, project_id)
+        if job:
+            raise ValueError(
+                f"project {project_id!r} has an active v1 analysis job ({job['id']}, "
+                f"status={job['status']}); cannot run legacy task simultaneously"
+            )
+        # Also check tasks table for active legacy task
+        row = conn.execute(
+            "SELECT id FROM tasks WHERE project_id=? AND status IN ('queued','running','paused') LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if row:
+            raise ValueError(
+                f"project {project_id!r} already has an active legacy task ({row['id']})"
+            )
+    else:  # v1
+        # v1 route: check for active legacy task
+        row = conn.execute(
+            "SELECT id FROM tasks WHERE project_id=? AND status IN ('queued','running','paused') LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if row:
+            raise ValueError(
+                f"project {project_id!r} has an active legacy task ({row['id']}); "
+                f"cannot submit v1 job simultaneously"
+            )
