@@ -1,6 +1,6 @@
 # ai-novel-screenplay-analyzer
 
-![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/python-3.10-blue) ![Node](https://img.shields.io/badge/node-20.19%2B-brightgreen) ![Version](https://img.shields.io/badge/version-v2.7-blue)
+![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/python-3.10-blue) ![Node](https://img.shields.io/badge/node-20.19%2B-brightgreen) ![Version](https://img.shields.io/badge/version-v2.8-blue)
 
 ## 小说剧本智能分析工作台
 
@@ -209,6 +209,7 @@ npm run dev                       # 启动前端开发服务器
 npm run build                     # 构建前端生产包
 npm test                          # 运行前端测试
 python -m pytest backend -q       # 运行后端测试
+python scripts/verify_legacy_baseline.py  # 验证旧契约基线（Task 1）
 ```
 
 在 `frontend` 目录：
