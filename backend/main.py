@@ -64,19 +64,13 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
-from repositories import events as event_repo
-from api_v1.router import router as api_v1_router
-from services.result_service import emit_result_published
+import operation_runner
 
 app = FastAPI()
-app.include_router(api_v1_router)
 
-# v1 API router (model management with encryption at rest)
-try:
-    from api_v1.router import router as v1_router
-    app.include_router(v1_router)
-except Exception as _e:
-    print(f"⚠️ v1 router not loaded: {_e}", flush=True)
+# ---------- Task 15: include transfer / maintenance routers ----------
+from api_v1.router import router as api_v1_router  # noqa: E402
+app.include_router(api_v1_router)
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -120,7 +114,12 @@ def _body_size_limit_for(request: Request) -> int:
 
     专用 PUT /api/task-progress/{id} 给 64MB（写原文断点），其它端点保持 10MB。
     单独的 URL 前缀匹配避免误伤：仅该路径的 PUT 走大通道，POST/DELETE 仍走 10MB。
+
+    Task 15: upload PATCH 使用 request.stream() 流式读取，不在中间件中缓存整块。
+    返回 -1 表示跳过 body size 检查。
     """
+    if request.method == "PATCH" and request.url.path.startswith("/api/uploads/"):
+        return -1  # skip body size check; upload handler streams body
     if (request.method == "PUT"
             and (request.url.path.startswith("/api/task-progress/")
                  or request.url.path.endswith("/text"))):
@@ -137,9 +136,14 @@ async def limit_body_size(request: Request, call_next):
     下游 handler 再次 request.body() 直接拿缓存，不会有双读开销。
 
     v25-fix：上限按 URL 路径动态决定（专用 PUT 给 64MB）。其余端点保持 10MB。
+
+    Task 15: upload PATCH 使用 request.stream()，limit=-1 时跳过 body 缓存。
     """
-    body = await request.body()
     limit = _body_size_limit_for(request)
+    if limit < 0:
+        # Stream-based endpoint (upload PATCH) -- skip body buffering.
+        return await call_next(request)
+    body = await request.body()
     if len(body) > limit:
         return _maybe_add_cors_headers(JSONResponse(
             status_code=413,
@@ -332,8 +336,8 @@ def init_db():
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
 
-        # Task 13: durable platform events.
-        event_repo.init_events_schema(conn)
+        # Task 15: operation_jobs table for import/export/backup/restore/purge.
+        operation_runner.init_operation_schema(conn)
 
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
@@ -390,6 +394,12 @@ try:
     task_engine.mark_stale_tasks_interrupted()
 except Exception as _e:
     print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
+
+# Task 15: on boot, mark stale operation jobs as interrupted.
+try:
+    operation_runner.mark_stale_jobs_interrupted()
+except Exception as _e:
+    print(f"warn: operation_runner mark_stale_jobs_interrupted failed: {_e}", flush=True)
 
 
 # ==================== 通用 ID 生成 ====================
@@ -581,43 +591,21 @@ def _lookup_llm_model(model_id: str) -> dict:
     "no such table: llm_models"）自动重建 schema 重试一次，不再需要重启进程。
     注意重建后表是空的，查不到行仍然是 422 model_not_registered，这是对的：
     数据确实没了，不该假装成功。
-
-    Task-14：支持从 api_key_ciphertext 解密密钥（加密 at rest）。
     """
-    def _query_llm(conn):
-        """Query llm_model, gracefully handling missing api_key_ciphertext column."""
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(llm_models)").fetchall()}
-        if "api_key_ciphertext" in cols:
-            return conn.execute(
-                "SELECT id, name, protocol, api_key, api_key_ciphertext, base_url, model_id FROM llm_models WHERE id=?",
-                (model_id,),
-            ).fetchone()
-        return conn.execute(
+    row = _db_call_with_retry(
+        lambda conn: conn.execute(
             "SELECT id, name, protocol, api_key, base_url, model_id FROM llm_models WHERE id=?",
             (model_id,),
-        ).fetchone()
-
-    row = _db_call_with_retry(_query_llm, what="_lookup_llm_model")
+        ).fetchone(),
+        what="_lookup_llm_model",
+    )
     if not row:
         raise HTTPException(status_code=422, detail={
             "status": "error",
             "error": "model_not_registered",
             "message": f"model_id={model_id!r} 未在 llm_models 中注册，请先在模型管理中添加",
         })
-    d = dict(row)
-    # Task-14: decrypt from ciphertext if available
-    ct_raw = d.get("api_key_ciphertext")
-    if ct_raw:
-        try:
-            from services.model_service import _decrypt, _get_master_key_bytes
-            import json as _json
-            envelope = _json.loads(ct_raw) if isinstance(ct_raw, str) else ct_raw
-            d["api_key"] = _decrypt(_get_master_key_bytes(), envelope)
-        except Exception as e:
-            print(f"⚠️ Failed to decrypt api_key for {model_id}: {e}", flush=True)
-    # Remove ciphertext from response dict
-    d.pop("api_key_ciphertext", None)
-    return d
+    return dict(row)
 
 
 def _call_llm(llm_model_id: str, system_prompt: str, text: str) -> str:
@@ -1793,17 +1781,6 @@ async def analyze(pid: str, req: AnalyzeRequest):
                 )
 
         conn.commit()
-
-        # Task 13: emit result_set.published event (index-only, no body/evidence).
-        try:
-            emit_result_published(
-                conn, pid, task_id=None,
-                node_count=len(data.nodes), edge_count=len(data.edges),
-            )
-            conn.commit()
-        except Exception:
-            pass  # event emission must not break the main flow
-
         return {"status": "success", "nodes": len(data.nodes), "edges": len(data.edges)}
     except HTTPException:
         raise
@@ -2185,54 +2162,39 @@ def _model_row_to_out(row) -> dict:
          response_model_exclude={"api_key"})
 def list_llm_models():
     """获取所有 LLM 模型配置（不含 api_key）"""
+    conn = get_db()
     try:
-        from services.model_service import legacy_list_models
-        rows = legacy_list_models()
-        # Map to old response format
-        result = []
-        for d in rows:
-            d["has_api_key"] = d.pop("has_secret", False)
-            result.append(d)
-        return result
-    except Exception:
-        # Fallback to direct DB query if model_service unavailable
-        conn = get_db()
-        try:
-            rows = conn.execute("SELECT * FROM llm_models ORDER BY is_default DESC, created_at DESC").fetchall()
-        finally:
-            conn.close()
-        return [_model_row_to_out(r) for r in rows]
+        rows = conn.execute("SELECT * FROM llm_models ORDER BY is_default DESC, created_at DESC").fetchall()
+    finally:
+        conn.close()
+    return [_model_row_to_out(r) for r in rows]
 
 
 @app.post("/api/llm-models")
 def add_llm_model(model: LLMModel):
     """添加新的 LLM 模型配置（密钥入库；响应不回显）。
     v8-Fix-1：api_key 必传——Optional 是为了 PUT 路径「保留原密钥」的契约，
-    新建模型不提供 api_key 是业务错误，必须 422 而非 IntegrityError。
-    Task-14：委托 model_service 进行加密存储。"""
+    新建模型不提供 api_key 是业务错误，必须 422 而非 IntegrityError。"""
     if not model.api_key:
         raise HTTPException(status_code=422, detail={
             "status": "error", "error": "api_key_required",
             "message": "新建模型必须提供 api_key（PUT 才允许为空以保留原密钥）",
         })
+    conn = get_db()
     try:
-        from services.model_service import create_model
-        return create_model(model.model_dump())
-    except Exception:
-        # Fallback to direct DB write if model_service unavailable
-        conn = get_db()
-        try:
-            model_id = f"llm_{secrets.token_hex(8)}"
-            if model.is_default:
-                conn.execute("UPDATE llm_models SET is_default = 0")
-            conn.execute(
-                "INSERT INTO llm_models (id, name, protocol, api_key, base_url, model_id, is_default) VALUES (?,?,?,?,?,?,?)",
-                (model_id, model.name, model.protocol, model.api_key, model.base_url, model.model_id, 1 if model.is_default else 0)
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        return {"status": "success", "id": model_id}
+        model_id = f"llm_{secrets.token_hex(8)}"
+
+        if model.is_default:
+            conn.execute("UPDATE llm_models SET is_default = 0")
+
+        conn.execute(
+            "INSERT INTO llm_models (id, name, protocol, api_key, base_url, model_id, is_default) VALUES (?,?,?,?,?,?,?)",
+            (model_id, model.name, model.protocol, model.api_key, model.base_url, model.model_id, 1 if model.is_default else 0)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "success", "id": model_id}
 
 
 @app.put("/api/llm-models/{model_id}")
@@ -2241,64 +2203,41 @@ def update_llm_model(model_id: str, model: LLMModel):
     v8-Fix-1：api_key 为 None / 空串 → 保留库中既有密钥；非空 → 更新。
     修 LLMManager.handleEdit：前端 LLMModelOut 剥了 api_key，PUT body 中该字段是
     undefined/缺失，被 Pydantic 解析为 None；以前会因为 required str 422 missing。
-    Task-14：委托 model_service 进行加密存储。
     """
+    conn = get_db()
     try:
-        from services.model_service import update_model
-        data = model.model_dump()
-        # Filter out None values to preserve existing fields
-        data = {k: v for k, v in data.items() if v is not None}
-        return update_model(model_id, data)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail={
-            "status": "error", "error": "model_not_found",
-            "message": str(e),
-        })
-    except Exception:
-        # Fallback to direct DB write if model_service unavailable
-        conn = get_db()
-        try:
-            if model.is_default:
-                conn.execute("UPDATE llm_models SET is_default = 0")
-            api_key = model.api_key
-            if not api_key:
-                row = conn.execute("SELECT api_key FROM llm_models WHERE id=?", (model_id,)).fetchone()
-                if not row:
-                    raise HTTPException(status_code=404, detail={
-                        "status": "error", "error": "model_not_found",
-                        "message": f"model_id={model_id!r} 不存在",
-                    })
-                api_key = row["api_key"]
-            conn.execute(
-                "UPDATE llm_models SET name=?, protocol=?, api_key=?, base_url=?, model_id=?, is_default=? WHERE id=?",
-                (model.name, model.protocol, api_key, model.base_url, model.model_id, 1 if model.is_default else 0, model_id)
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        return {"status": "success"}
+        if model.is_default:
+            conn.execute("UPDATE llm_models SET is_default = 0")
+
+        api_key = model.api_key
+        if not api_key:  # None 或 "" → 保留原密钥
+            row = conn.execute("SELECT api_key FROM llm_models WHERE id=?", (model_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail={
+                    "status": "error", "error": "model_not_found",
+                    "message": f"model_id={model_id!r} 不存在",
+                })
+            api_key = row["api_key"]
+
+        conn.execute(
+            "UPDATE llm_models SET name=?, protocol=?, api_key=?, base_url=?, model_id=?, is_default=? WHERE id=?",
+            (model.name, model.protocol, api_key, model.base_url, model.model_id, 1 if model.is_default else 0, model_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "success"}
 
 
 @app.delete("/api/llm-models/{model_id}")
 def delete_llm_model(model_id: str):
-    """Task-14: soft-delete (set archived_at) via model_service."""
+    conn = get_db()
     try:
-        from services.model_service import delete_model
-        return delete_model(model_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail={
-            "status": "error", "error": "model_not_found",
-            "message": f"model_id={model_id!r} 不存在",
-        })
-    except Exception:
-        # Fallback: physical delete if model_service unavailable
-        conn = get_db()
-        try:
-            conn.execute("DELETE FROM llm_models WHERE id=?", (model_id,))
-            conn.commit()
-        finally:
-            conn.close()
-        return {"status": "success"}
+        conn.execute("DELETE FROM llm_models WHERE id=?", (model_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "success"}
 
 
 @app.post("/api/llm-models/test")
@@ -2381,46 +2320,28 @@ async def test_llm_model(req: TestLLMRequest):
          response_model_exclude={"api_key"})
 def get_default_model():
     """获取默认 LLM 模型（不含 api_key）"""
+    conn = get_db()
     try:
-        from services.model_service import legacy_get_default
-        d = legacy_get_default()
-        if d:
-            d["has_api_key"] = d.pop("has_secret", False)
-            return d
-        return None
-    except Exception:
-        conn = get_db()
-        try:
-            model = conn.execute("SELECT * FROM llm_models WHERE is_default=1 LIMIT 1").fetchone()
-        finally:
-            conn.close()
-        if model:
-            return _model_row_to_out(model)
-        return None
+        model = conn.execute("SELECT * FROM llm_models WHERE is_default=1 LIMIT 1").fetchone()
+    finally:
+        conn.close()
+    if model:
+        return _model_row_to_out(model)
+    return None
 
 
 @app.get("/api/llm-models/{model_id}", response_model=LLMModelOut,
          response_model_exclude={"api_key"})
 def get_llm_model(model_id: str):
     """获取单个 LLM 模型配置（不含 api_key）"""
+    conn = get_db()
     try:
-        from services.model_service import legacy_get_model
-        d = legacy_get_model(model_id)
-        if d:
-            d["has_api_key"] = d.pop("has_secret", False)
-            return d
+        model = conn.execute("SELECT * FROM llm_models WHERE id=?", (model_id,)).fetchone()
+    finally:
+        conn.close()
+    if not model:
         raise HTTPException(status_code=404, detail={"error": "model_not_found"})
-    except HTTPException:
-        raise
-    except Exception:
-        conn = get_db()
-        try:
-            model = conn.execute("SELECT * FROM llm_models WHERE id=?", (model_id,)).fetchone()
-        finally:
-            conn.close()
-        if not model:
-            raise HTTPException(status_code=404, detail={"error": "model_not_found"})
-        return _model_row_to_out(model)
+    return _model_row_to_out(model)
 
 
 # ==================== v27 后端任务引擎接口 ====================
