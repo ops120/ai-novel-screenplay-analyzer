@@ -14,6 +14,8 @@ import TaskPanel, { useTaskCounts } from './TaskPanel.jsx';
 import AliasPanel from './AliasPanel.jsx';
 import CharacterInspector from './CharacterInspector.jsx';
 import RelationshipTimeline from './RelationshipTimeline.jsx';
+import PlatformStatusPanel from './PlatformStatusPanel.jsx';
+import { useConnectionStore } from './connectionStore.js';
 import { decodeFileText, isSmallPasteText } from './encodingDetect.js';
 import {
   buildCharacterProfile, buildRelationshipTracks, getChapters,
@@ -158,6 +160,7 @@ export default function App() {
   const [showProjectDrawer, setShowProjectDrawer] = useState(false);
   const [showTaskDrawer, setShowTaskDrawer] = useState(false);
   const [showAliasDrawer, setShowAliasDrawer] = useState(false);
+  const [showPlatformStatus, setShowPlatformStatus] = useState(false);
   const [showThresholdPopover, setShowThresholdPopover] = useState(false);
   const [isFocusMode, setIsFocusMode] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -735,6 +738,7 @@ export default function App() {
           { id: 'task', icon: Icons.task, label: '任务' },
           { id: 'model', icon: Icons.model, label: '模型' },
           { id: 'config', icon: Icons.config, label: '配置' },
+          { id: 'platform', icon: Icons.info, label: '平台' },
           { id: 'about', icon: Icons.info, label: '关于' },
         ].map(item => (
           <button
@@ -756,6 +760,9 @@ export default function App() {
                 setShowTimelineDrawer(false);
                 setShowTaskDrawer(false);
                 setShowAbout(true);
+              }
+              else if (item.id === 'platform') {
+                setShowPlatformStatus(v => !v);
               }
               else if (item.id === 'timeline') {
                 setShowProjectDrawer(false);
@@ -1401,6 +1408,13 @@ export default function App() {
       )}
       {showLLMManager && (
         <LLMManager onClose={() => setShowLLMManager(false)} />
+      )}
+      {showPlatformStatus && (
+        <div className="nl-config-overlay" onClick={() => setShowPlatformStatus(false)}>
+          <div className="nl-config-modal" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Platform status">
+            <PlatformStatusPanel onClose={() => setShowPlatformStatus(false)} />
+          </div>
+        </div>
       )}
       {showConfig && (
         <div className="nl-config-overlay" onClick={() => setShowConfig(false)}>

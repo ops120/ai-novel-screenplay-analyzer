@@ -15,7 +15,7 @@ test('listAliases GET returns aliases array', async () => {
     seenUrl = url;
     return {
       ok: true,
-      text: async () => JSON.stringify({ aliases: [{ id: 'a1', alias_label: '韩老魔', main_label: '韩立' }] }),
+      json: async () => ({ aliases: [{ id: 'a1', alias_label: '韩老魔', main_label: '韩立' }] }),
     };
   };
   const aliases = await listAliases('p1');
@@ -26,7 +26,7 @@ test('listAliases GET returns aliases array', async () => {
 });
 
 test('listAliases returns [] on empty payload', async () => {
-  globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ aliases: [] }) });
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ aliases: [] }) });
   assert.deepEqual(await listAliases('p1'), []);
 });
 
@@ -34,7 +34,7 @@ test('createAlias POST sends labels and returns body', async () => {
   let seen;
   globalThis.fetch = async (url, options) => {
     seen = { url, options };
-    return { ok: true, text: async () => JSON.stringify({ id: 'a2' }) };
+    return { ok: true, json: async () => ({ id: 'a2' }) };
   };
   const body = await createAlias('p1', '韩老魔', '韩立');
   assert.equal(seen.url, '/api/projects/p1/aliases');
@@ -48,7 +48,7 @@ test('deleteAlias DELETE targets alias id', async () => {
   let seen;
   globalThis.fetch = async (url, options) => {
     seen = { url, options };
-    return { ok: true, text: async () => JSON.stringify({ status: 'success' }) };
+    return { ok: true, json: async () => ({ status: 'success' }) };
   };
   await deleteAlias('p1', 'a2');
   assert.equal(seen.url, '/api/projects/p1/aliases/a2');
@@ -59,7 +59,7 @@ test('api error propagates errorCode and status', async () => {
   globalThis.fetch = async () => ({
     ok: false,
     status: 422,
-    text: async () => JSON.stringify({ detail: { error: 'alias_cycle' } }),
+    json: async () => ({ detail: { error: 'alias_cycle' } }),
   });
   await assert.rejects(createAlias('p1', 'a', 'b'), (err) => {
     assert.equal(err.errorCode, 'alias_cycle');

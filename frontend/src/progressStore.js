@@ -5,33 +5,20 @@
 //   致命瓶颈（999 项目 15MB 文本写不进去，刷新后整页空空如也）。
 //
 // 这次改造：
-//   - 全部走 fetch + 本地 FastAPI（/api/task-progress），无 localStorage 依赖。
+//   - 全部走 platformApi（httpClient），无 localStorage 依赖。
 //   - saveProgress 走 PUT（专用 64MB 通道）一次写完整篇原文 + 切片参数。
 //   - updateProgress 走 PATCH 只更新 lastCompleted（不再重传原文，断点节省带宽）。
 //   - getProgress 走 GET 单条（含 text）；listProgress 走 GET 列表（不含 text，
 //     避免一次拉几 MB → 几十 MB 进内存）。
 //   - clearProgress 走 DELETE（完成/放弃时调用）。
-//   - 返回值统一 Promise；HTTP 错误抛错让调用方知晓（store / taskManager
-//     据此决定是否回退到「无断点」状态）。
+//
+// v29: migrated to use platformApi (httpClient) for all requests.
 
-import { API_BASE } from './config.js';
+import { request as apiRequest } from './platformApi.js';
 
-function endpoint(projectId) {
+function endpointPath(projectId) {
   const pid = encodeURIComponent(String(projectId ?? ''));
-  return `${API_BASE}/task-progress/${pid}`;
-}
-
-async function readJsonOrThrow(res) {
-  if (!res.ok) {
-    let detail = '';
-    try {
-      detail = JSON.stringify(await res.json());
-    } catch {
-      // 忽略：有些端点返纯文本/空 body
-    }
-    throw new Error(`HTTP ${res.status} ${res.statusText || ''} ${detail}`.trim());
-  }
-  return res.json();
+  return `/task-progress/${pid}`;
 }
 
 /**
@@ -42,14 +29,6 @@ async function readJsonOrThrow(res) {
  *
  * @param {string} projectId
  * @param {object} payload
- *   - totalChunks: number
- *   - lastCompleted: number
- *   - text: string            原文（最大约 64MB UTF-8）
- *   - chunkSize: number
- *   - concurrency: number
- *   - llmModelName: string
- *   - chapterFrom: string
- *   - chapterTo: string
  * @returns {Promise<object>} 后端响应（含 status: 'success'）
  */
 export async function saveProgress(projectId, payload) {
@@ -66,12 +45,10 @@ export async function saveProgress(projectId, payload) {
     chapterFrom: payload.chapterFrom || '',
     chapterTo: payload.chapterTo || '',
   };
-  const res = await fetch(endpoint(projectId), {
+  return apiRequest(endpointPath(projectId), {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  return readJsonOrThrow(res);
 }
 
 /**
@@ -80,10 +57,12 @@ export async function saveProgress(projectId, payload) {
  */
 export async function getProgress(projectId) {
   if (!projectId) return null;
-  // 不显式传 method：fetch 默认 GET，避免测试 mock 把 method:'GET' 当作自定义请求
-  const res = await fetch(endpoint(projectId));
-  if (res.status === 404) return null;
-  return readJsonOrThrow(res);
+  try {
+    return await apiRequest(endpointPath(projectId));
+  } catch (e) {
+    if (e && e.status === 404) return null;
+    throw e;
+  }
 }
 
 /**
@@ -91,8 +70,7 @@ export async function getProgress(projectId) {
  * @returns {Promise<Array>}
  */
 export async function listProgress() {
-  const res = await fetch(`${API_BASE}/task-progress`);
-  return readJsonOrThrow(res);
+  return apiRequest('/task-progress');
 }
 
 /**
@@ -100,12 +78,9 @@ export async function listProgress() {
  *
  * @param {string} projectId
  * @param {{ lastCompleted: number }} patch
- * @param {AbortSignal} [signal] 外部取消信号。任务被 abort 时透传，让 fire-and-forget
- *        路径的 onProgress 也能被取消，避免「任务已取消还在写断点」的诡异副作用。
+ * @param {AbortSignal} [signal] 外部取消信号。
  */
 // v26.1：PATCH 节流 —— 简单去重：相同 lastCompleted 跳过 fetch。
-// 任务高并发时 onProgress 频繁触发（每片都 PATCH 一次 → 网络抖动 + 后端 WAL 写放大）；
-// 实际上同一片只需 PATCH 一次就够了。后端用 MAX(lastCompleted) 不回退，所以省略中间值不影响。
 const _lastPatched = new Map();
 
 export async function updateProgress(projectId, patch, signal) {
@@ -117,13 +92,12 @@ export async function updateProgress(projectId, patch, signal) {
   if (last !== undefined && last === patch.lastCompleted) {
     return { status: 'success', projectId, throttled: true };
   }
-  const res = await fetch(endpoint(projectId), {
+  const opts = {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ lastCompleted: patch.lastCompleted }),
-    ...(signal ? { signal } : {}),
-  });
-  const out = await readJsonOrThrow(res);
+  };
+  if (signal) opts.signal = signal;
+  const out = await apiRequest(endpointPath(projectId), opts);
   _lastPatched.set(projectId, patch.lastCompleted);
   return out;
 }
@@ -134,7 +108,10 @@ export async function updateProgress(projectId, patch, signal) {
 export async function clearProgress(projectId) {
   if (!projectId) return;
   _lastPatched.delete(projectId);
-  const res = await fetch(endpoint(projectId), { method: 'DELETE' });
-  if (res.status === 404) return { status: 'success', projectId };
-  return readJsonOrThrow(res);
+  try {
+    return await apiRequest(endpointPath(projectId), { method: 'DELETE' });
+  } catch (e) {
+    if (e && e.status === 404) return { status: 'success', projectId };
+    throw e;
+  }
 }

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { API_BASE, loadConfig, saveConfig } from './config.js';
+import { request as apiRequest } from './platformApi.js';
 import * as taskManager from './taskManager.js';
 import { listTasks as apiListTasks, createTask as apiCreateTask, patchTask as apiPatchTask, deleteTask as apiDeleteTask, retryTask as apiRetryTask, rowToTask as apiRowToTask } from './taskApi.js';
 import { getFailure, clearFailure } from './failureStore.js';
@@ -261,8 +262,7 @@ export const useStore = create((set, get) => {
   fetchProjectChapters: async (pid) => {
     if (!pid) return [];
     try {
-      const r = await fetch(`${API_BASE}/projects/${pid}/chapters`);
-      const data = await r.json();
+      const data = await apiRequest(`/projects/${pid}/chapters`);
       if (data.status === 'success') {
         set({ textChapterRanges: data.ranges || [] });
         return data.ranges || [];
@@ -278,26 +278,21 @@ export const useStore = create((set, get) => {
     if (typeof text !== 'string' || !text.length) {
       throw new Error('uploadProjectText: text required and non-empty');
     }
-    const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/text`, {
+    const r = await apiRequest(`/projects/${encodeURIComponent(projectId)}/text`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, encoding: encoding || 'utf-8' }),
     });
-    if (!res.ok) {
-      let detail = '';
-      try { detail = JSON.stringify(await res.json()); } catch { /* ignore */ }
-      throw new Error(`HTTP ${res.status} ${detail}`);
-    }
-    const r = await res.json();
     return { chars: r.chars, encoding: r.encoding, updatedAt: r.updatedAt || Date.now() };
   },
 
   fetchProjectText: async (projectId) => {
     if (!projectId) return null;
-    const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/text`);
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+    try {
+      return await apiRequest(`/projects/${encodeURIComponent(projectId)}/text`);
+    } catch (e) {
+      if (e && e.status === 404) return null;
+      throw e;
+    }
   },
 
   // v24：任务管理actions
@@ -410,9 +405,7 @@ export const useStore = create((set, get) => {
   fetchLlmModels: async () => {
     const seq = ++llmFetchSeq;
     try {
-      const res = await fetch(`${API_BASE}/llm-models`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const data = await apiRequest('/llm-models');
       if (seq !== llmFetchSeq) return;
       if (!Array.isArray(data)) return;
       if (data.length === 0) {
@@ -433,12 +426,10 @@ export const useStore = create((set, get) => {
 
   addLlmModel: async (model) => {
     try {
-      const res = await fetch(`${API_BASE}/llm-models`, {
+      const r = await apiRequest('/llm-models', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(model)
+        body: JSON.stringify(model),
       });
-      const r = await res.json();
       if (r.status === 'success') {
         await get().fetchLlmModels();
         return { success: true, id: r.id };
@@ -451,12 +442,10 @@ export const useStore = create((set, get) => {
 
   updateLlmModel: async (id, model) => {
     try {
-      const res = await fetch(`${API_BASE}/llm-models/${id}`, {
+      const r = await apiRequest(`/llm-models/${id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(model)
+        body: JSON.stringify(model),
       });
-      const r = await res.json();
       if (r.status === 'success') {
         await get().fetchLlmModels();
         return { success: true };
@@ -469,8 +458,7 @@ export const useStore = create((set, get) => {
 
   deleteLlmModel: async (id) => {
     try {
-      const res = await fetch(`${API_BASE}/llm-models/${id}`, { method: 'DELETE' });
-      const r = await res.json();
+      const r = await apiRequest(`/llm-models/${id}`, { method: 'DELETE' });
       if (r.status === 'success') {
         await get().fetchLlmModels();
         return { success: true };
@@ -483,24 +471,19 @@ export const useStore = create((set, get) => {
 
   testLlmModel: async (cfg) => {
     try {
-      const res = await fetch(`${API_BASE}/llm-models/test`, {
+      const data = await apiRequest('/llm-models/test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cfg)
+        body: JSON.stringify(cfg),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        // FastAPI HTTPException 把错误包在 detail 里；拆出来与成功响应同形。
-        const d = data && data.detail;
-        const message = (d && typeof d === 'object' && d.message)
-          || (typeof d === 'string' ? d : null)
-          || data.message
-          || `HTTP ${res.status}`;
-        return { status: 'error', message, errorCode: d && d.error };
-      }
       return data;
     } catch (e) {
-      return { status: 'error', message: e.message };
+      // httpClient already parses error detail; extract message and errorCode
+      const message = e?.body?.detail?.message
+        || (typeof e?.body?.detail === 'string' ? e.body.detail : null)
+        || e?.body?.message
+        || e?.message
+        || 'Request failed';
+      return { status: 'error', message, errorCode: e?.errorCode || '' };
     }
   },
 
@@ -514,9 +497,7 @@ export const useStore = create((set, get) => {
 
   fetchProjects: async () => {
     try {
-      const res = await fetch(`${API_BASE}/projects`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const data = await apiRequest('/projects');
       set({ projects: data, projectError: '' });
     } catch (e) {
       console.error("获取项目失败", e);
@@ -541,9 +522,7 @@ export const useStore = create((set, get) => {
 
     const startTime = Date.now();
     try {
-      const res = await fetch(`${API_BASE}/projects/${pid}/data`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const data = await apiRequest(`/projects/${pid}/data`);
 
       // v24.4.6：检查是否仍是当前项目
       if (get().currentProjectId !== currentId) return;
@@ -573,9 +552,7 @@ export const useStore = create((set, get) => {
     const pid = get().currentProjectId;
     if (!pid) return;
     try {
-      const res = await fetch(`${API_BASE}/projects/${pid}/data`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const data = await apiRequest(`/projects/${pid}/data`);
       if (get().currentProjectId !== pid) return;
       set({ nodes: data.nodes || [], edges: data.edges || [], isLoadingProject: false });
     } catch (e) {
@@ -587,21 +564,18 @@ export const useStore = create((set, get) => {
     if (!name.trim()) return;
     try {
       set({ projectError: '' });
-      const res = await fetch(`${API_BASE}/projects`, {
+      const p = await apiRequest('/projects', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name })
+        body: JSON.stringify({ name }),
       });
-      if (res.status === 409) {
-        const r = await res.json();
-        set({ projectError: `重名：${r.existing_id}` });
-        return;
-      }
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
-      const p = await res.json();
       await get().fetchProjects();
       await get().selectProject(p.id);
     } catch (e) {
+      if (e && e.status === 409) {
+        const existingId = e.body?.existing_id || '';
+        set({ projectError: `重名：${existingId}` });
+        return;
+      }
       console.error("创建项目失败", e);
       throw e;
     }
@@ -609,32 +583,29 @@ export const useStore = create((set, get) => {
 
   deleteProject: async (id) => {
     try {
-      const res = await fetch(`${API_BASE}/projects/${id}`, { method: 'DELETE' });
-      if (res.ok) {
-        // v28: 后端 FK CASCADE 处理\uff1b剩下 task 记录被删除
-        await get().fetchProjects();
-        if (get().currentProjectId === id) {
-          set({ currentProjectId: null, nodes: [], edges: [], isLoadingProject: false, projectError: '', lastFailure: null, tasks: [] });
-        }
+      await apiRequest(`/projects/${id}`, { method: 'DELETE' });
+      // v28: FK CASCADE
+      await get().fetchProjects();
+      if (get().currentProjectId === id) {
+        set({ currentProjectId: null, nodes: [], edges: [], isLoadingProject: false, projectError: '', lastFailure: null, tasks: [] });
       }
     } catch (e) {
-      console.error("删除项目失败", e);
+      console.error(e);
     }
   },
 
   renameProject: async (id, newName) => {
     try {
-      const res = await fetch(`${API_BASE}/projects/${id}`, {
+      await apiRequest(`/projects/${id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newName })
+        body: JSON.stringify({ name: newName }),
       });
-      if (res.status === 409) {
+      await get().fetchProjects();
+    } catch (e) {
+      if (e && e.status === 409) {
         set({ projectError: '项目名已存在' });
         return;
       }
-      if (res.ok) await get().fetchProjects();
-    } catch (e) {
       console.error("重命名项目失败", e);
     }
   },
@@ -642,12 +613,10 @@ export const useStore = create((set, get) => {
   // ==================== v24 炼化（走 taskManager）===================
 
   updateProjectDescription: async (pid, description) => {
-    const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(pid)}`, {
+    await apiRequest(`/projects/${encodeURIComponent(pid)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: '', description }),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
     await get().fetchProjects();
     return { ok: true };
   },

@@ -2,73 +2,45 @@
 // Thin wrappers around the backend task engine endpoints.
 // v28: backend task engine replaces in-browser execution; the frontend only
 // creates/polls/patches/deletes tasks here.
+// v29: migrated to use platformApi (httpClient) for all requests.
 
-import { API_BASE } from './config.js';
-
-async function _jsonOrThrow(res) {
-  const text = await res.text();
-  let body = {};
-  try { body = text ? JSON.parse(text) : {}; } catch { body = { raw: text }; }
-  if (!res.ok) {
-    const detail = body && body.detail ? body.detail : body;
-    const err = new Error(detail?.message || `HTTP ${res.status}`);
-    err.status = res.status;
-    err.body = body;
-    err.errorCode = detail?.error || '';
-    throw err;
-  }
-  return body;
-}
+import { request as apiRequest } from './platformApi.js';
 
 export async function listTasks(projectId) {
   if (!projectId) throw new Error('listTasks: projectId required');
-  const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/tasks`);
-  return _jsonOrThrow(res);
+  return apiRequest(`/projects/${encodeURIComponent(projectId)}/tasks`);
 }
 
 export async function createTask(projectId, payload) {
   if (!projectId) throw new Error('createTask: projectId required');
-  const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/tasks`, {
+  return apiRequest(`/projects/${encodeURIComponent(projectId)}/tasks`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload || {}),
   });
-  return _jsonOrThrow(res);
 }
 
 export async function patchTask(projectId, taskId, payload) {
   if (!projectId || !taskId) throw new Error('patchTask: projectId+taskId required');
-  const res = await fetch(
-    `${API_BASE}/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`,
+  return apiRequest(
+    `/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`,
     {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
     },
   );
-  return _jsonOrThrow(res);
 }
 
 export async function deleteTask(projectId, taskId) {
   if (!projectId || !taskId) throw new Error('deleteTask: projectId+taskId required');
-  const res = await fetch(
-    `${API_BASE}/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`,
+  return apiRequest(
+    `/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`,
     { method: 'DELETE' },
   );
-  return _jsonOrThrow(res);
 }
 
 // v2.7: retry reuses the same task row — no new task is created.
-// API_BASE already includes the /api prefix, so the path is tasks/<id>/retry.
 export async function retryTask(taskId) {
-  const r = await fetch(`${API_BASE}/tasks/${taskId}/retry`, { method: 'POST' });
-  if (!r.ok) {
-    const text = await r.text().catch(() => '');
-    const err = new Error(`retry failed: ${r.status} ${text}`);
-    err.status = r.status;
-    throw err;
-  }
-  return r.json();
+  return apiRequest(`/tasks/${taskId}/retry`, { method: 'POST' });
 }
 
 // Map a backend task row to the shape the rest of the UI expects.

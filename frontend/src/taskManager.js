@@ -21,7 +21,7 @@ import {
   clampConcurrency,
 } from './analysisFlow.js';
 import { detectChapterRanges, splitTextWithChapterContext } from './chapterSplitter.js';
-import { API_BASE } from './config.js';
+import { request as apiRequest } from './platformApi.js';
 import { saveFailure, clearFailure, getFailure } from './failureStore.js';
 import {
   saveProgress,
@@ -180,13 +180,9 @@ async function fetchChunkMetas(projectId, chunkSize, chapterFrom, chapterTo) {
   params.set('chunk_size', String(chunkSize || 500));
   if (chapterFrom) params.set('chapter_from', String(chapterFrom));
   if (chapterTo) params.set('chapter_to', String(chapterTo));
-  const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/chunk-metas?${params.toString()}`);
-  if (!res.ok) {
-    let detail = '';
-    try { detail = JSON.stringify(await res.json()); } catch { /* ignore */ }
-    throw new Error(`HTTP ${res.status} ${detail}`);
-  }
-  const body = await res.json();
+  const body = await apiRequest(
+    `/projects/${encodeURIComponent(projectId)}/chunk-metas?${params.toString()}`,
+  );
   if (body.status !== 'success') throw new Error('chunk-metas 返回 status=' + body.status);
   return {
     total: body.total,
@@ -302,25 +298,28 @@ async function executeTask(task) {
     };
     if (!isLargeText) body.text = chunk;
     try {
-      const res = await fetch(`${API_BASE}/projects/${projectId}/analyze`, {
+      const r = await apiRequest(`/projects/${projectId}/analyze`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal: task.abortController.signal,
       });
-      const r = await res.json().catch(() => ({}));
-      if (res.ok && r.status === 'success') return { ok: true };
+      if (r.status === 'success') return { ok: true };
       return {
         ok: false,
-        message: r.message || r.detail?.message || `HTTP ${res.status}`,
-        status: res.status,
+        message: r.message || r.detail?.message || 'Request failed',
+        status: 0,
         chunkIndex: meta?.chunkIndex ?? index,
       };
     } catch (err) {
       if (err && err.name === 'AbortError') {
         return { ok: false, message: '已取消', status: -1, chunkIndex: meta?.chunkIndex ?? index };
       }
-      return { ok: false, message: err && err.message ? err.message : String(err), chunkIndex: meta?.chunkIndex ?? index };
+      return {
+        ok: false,
+        message: err && err.message ? err.message : String(err),
+        status: err?.status || 0,
+        chunkIndex: meta?.chunkIndex ?? index,
+      };
     }
   };
 
