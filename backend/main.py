@@ -67,6 +67,7 @@ from api_v1.router import v1_router
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
+import analysis_core
 
 # Task 2: delegate connection creation to db.py
 try:
@@ -405,12 +406,6 @@ def init_db():
 
 init_db()
 
-# v27: on boot, mark queued/running/paused tasks as interrupted.
-try:
-    task_engine.mark_stale_tasks_interrupted()
-except Exception as _e:
-    print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
-
 
 # ==================== 通用 ID 生成 ====================
 # Fix-3：项目 ID 升级到 secrets.token_urlsafe(16)——128-bit 不可枚举。
@@ -641,74 +636,25 @@ def _call_llm(llm_model_id: str, system_prompt: str, text: str) -> str:
 def _parse_analyze_payload(raw: str) -> AnalyzeResponse:
     r"""提取 LLM 响应中的第一个合法 JSON 对象，必须过 Pydantic schema。
 
-    v10.2 修复：原 regex `\{.*\}` 是贪婪匹配，遇到 <think>...</think>
-    思考块或尾随说明文字时会吞掉全部内容，导致 json.loads 报 "Extra data"。
-    改用 json.JSONDecoder().raw_decode() —— 原生理解 JSON 语法（含嵌套花括号），
-    返回 (value, end_pos) 元组，自动跳过前缀空白。
-
-    v14-Fix-5：宽容降级。当整块响应中只有个别 node/edge 字段缺失（如边缺
-    target/source）时，整体 Validate 会让整个切片失败并浪费已消耗的 token。
-    改为：先尝试整体校验；失败时进入逐项降级，仅丢弃不合法节点/边，保留
-    其余已合法部分；只有在 nodes 与 edges 全部降级为空时才报错。
+    Delegates to analysis_core.parse_analyze_payload for the pure parsing logic,
+    then converts the DTOs to Pydantic models for DB write path compatibility.
     """
-    decoder = json.JSONDecoder()
-    idx = 0
-    while idx < len(raw):
-        # 跳过非 JSON 字符（思考块、说明文字等）
-        if raw[idx] == '{':
-            try:
-                data, _ = decoder.raw_decode(raw[idx:])
-            except json.JSONDecodeError:
-                idx += 1
-                continue
-            if not isinstance(data, dict):
-                idx += 1
-                continue
-            try:
-                return AnalyzeResponse.model_validate(data)
-            except ValidationError:
-                # 整体校验失败：进入逐项降级，丢弃不合法 node/edge
-                kept_nodes, kept_edges, total = _salvage_partial_response(data)
-                if total == 0:
-                    # 整块响应根本没有 nodes/edges 字段可救，向上抛错让重试
-                    raise
-                if not kept_nodes and not kept_edges:
-                    raise
-                return AnalyzeResponse(nodes=kept_nodes, edges=kept_edges)
-        idx += 1
-    raise ValueError("响应中未找到 JSON 对象")
+    dto = analysis_core.parse_analyze_payload(raw)
+    return AnalyzeResponse(
+        nodes=[AnalyzeNode(id=n.id, label=n.label, sect=n.sect, chapter=n.chapter) for n in dto.nodes],
+        edges=[AnalyzeEdge(source=e.source, target=e.target, label=e.label, chapter=e.chapter) for e in dto.edges],
+    )
 
 
 def _salvage_partial_response(data: dict) -> tuple[list, list, int]:
     """v14-Fix-5：逐项校验 nodes/edges，跳过不合法项。
 
-    返回 (合法 nodes, 合法 edges, 总节点+总边数)。
-    若总数为 0 或合法项为 0，调用方会继续向上抛错。
+    Delegates to analysis_core.salvage_partial_response, then converts to Pydantic models.
     """
-    nodes_field = data.get("nodes") if isinstance(data, dict) else None
-    edges_field = data.get("edges") if isinstance(data, dict) else None
-    nodes_list = nodes_field if isinstance(nodes_field, list) else []
-    edges_list = edges_field if isinstance(edges_field, list) else []
-
-    kept_nodes: list = []
-    for item in nodes_list:
-        if not isinstance(item, dict):
-            continue
-        try:
-            kept_nodes.append(AnalyzeNode.model_validate(item))
-        except ValidationError:
-            continue
-
-    kept_edges: list = []
-    for item in edges_list:
-        if not isinstance(item, dict):
-            continue
-        try:
-            kept_edges.append(AnalyzeEdge.model_validate(item))
-        except ValidationError:
-            continue
-
-    return kept_nodes, kept_edges, len(nodes_list) + len(edges_list)
+    kept_n, kept_e, total = analysis_core.salvage_partial_response(data)
+    nodes = [AnalyzeNode.model_validate(n) for n in kept_n]
+    edges = [AnalyzeEdge.model_validate(e) for e in kept_e]
+    return nodes, edges, total
 
 
 async def _analyze_with_llm(req: AnalyzeRequest) -> AnalyzeResponse:
@@ -788,116 +734,30 @@ def _load_project_text(pid: str) -> str:
 
 _ZH_NUM = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
 
-_CHAPTER_PATTERNS = [
-    r"^[^\n]{0,30}?第([零〇一二三四五六七八九十百千]+)章[ 　 ]*([^\n\r]{0,30})",
-    r"^[^\n]{0,30}?第([零〇一二三四五六七八九十百千]+)回[ 　 ]*([^\n\r]{0,30})",
-    r"^[^\n]{0,30}?(序章|序言)[ 　 ]*([^\n\r]{0,30})?",
-    r"^[^\n]{0,30}?序[ 　 ]*([^\n\r]{0,30})?",
-    r"^[^\n]{0,30}?(楔子|引子|终章)[ 　 ]*([^\n\r]{0,30})?",
-]
-
 
 def _normalize_num(zh):
     """JS normalizeNum：第零章/〇 章 → 第一章（防 LLM 误读）。"""
-    if not zh:
-        return zh
-    if zh in ("零", "〇"):
-        return "一"
-    return zh
+    return analysis_core.normalize_num(zh)
 
 
 def _format_chapter(match_text, group1, group2):
-    """v26.4：与 JS chapterSplitter 保持一致。
-    第N章/回 可能带《》目录 前缀，所以不再依赖 match_text 的开头位置，
-    而是用正则重抓「第+数字+章/回」位置，再切片出标题。
-    """
-    import re as _re
-    m = _re.search(r"第([零〇一二三四五六七八九十百千]+)([章回])", match_text)
-    if m:
-        num = _normalize_num(m.group(1))
-        tag = m.group(2)
-        title = match_text[m.end():].strip()
-        return f"第{num}{tag} {title}" if title else f"第{num}{tag}"
-    # 序/序章/序言：从去前缀后的 body 判 tag
-    import re as _re2
-    body = _re2.sub(r"^[^\n]{0,30}?", "", match_text)
-    if body.startswith("序"):
-        if body.startswith(("序章", "序言")):
-            tag = body[:2]
-        else:
-            tag = "序"
-        title = body[len(tag):].strip()
-        return f"{tag} {title}" if title else tag
-    # 楔子/引子/终章 等
-    tag = body[:2]
-    title = (group1 or "").strip()
-    return f"{tag} {title}" if title else tag
+    """v26.4：与 JS chapterSplitter 保持一致。"""
+    return analysis_core.format_chapter(match_text, group1, group2)
 
 
 def _detect_chapter_ranges(text):
-    """JS detectChapterRanges 的 Python 移植。
-    返回 [{chapter, start}]，按 start 升序去重；空文本返 []。
-    """
-    if not isinstance(text, str) or not text:
-        return []
-    import re as _re
-    matches = []
-    for pattern in _CHAPTER_PATTERNS:
-        regex = _re.compile(pattern, _re.MULTILINE)
-        for m in regex.finditer(text):
-            chapter = _format_chapter(m.group(0), m.group(1), m.group(2) if m.lastindex and m.lastindex >= 2 else None)
-            chapter = _re.sub(r"\s+", " ", chapter).strip()
-            if not chapter:
-                continue
-            matches.append({"chapter": chapter, "start": m.start()})
-    if not matches:
-        return []
-    matches.sort(key=lambda x: x["start"])
-    dedup = []
-    for m in matches:
-        if not dedup or m["start"] > dedup[-1]["start"]:
-            dedup.append(m)
-    return dedup
+    """JS detectChapterRanges 的 Python 移植。"""
+    return analysis_core.detect_chapter_ranges(text)
 
 
 def _get_chapter_for_chunk(chunk_index, chunk_size, ranges):
-    """v26.4：与 JS getChapterForChunk 保持一致。
-    chunkStart = chunk_index * chunk_size（与 for-loop 100% 对齐）。
-    chunkStart 在第一个章节之前时（如文件头/前言），默认用第一章。
-    """
-    if not isinstance(chunk_index, int) or chunk_index < 0:
-        return ""
-    if not isinstance(chunk_size, int) or chunk_size <= 0:
-        return ""
-    if not ranges:
-        return ""
-    chunk_start = chunk_index * chunk_size
-    # v26.4：chunkStart < 第一个章节 start 时默认用第一章
-    if chunk_start < ranges[0]["start"]:
-        return ranges[0]["chapter"]
-    current = ""
-    for r in ranges:
-        if r["start"] <= chunk_start:
-            current = r["chapter"]
-        else:
-            break
-    return current
+    """v26.4：与 JS getChapterForChunk 保持一致。"""
+    return analysis_core.get_chapter_for_chunk(chunk_index, chunk_size, ranges)
 
 
 def _compute_chunk_index_by_chapter(ranges, chunk_start, chapter_from, chapter_to):
-    """JS buildChunks 章节过滤：chunk 起点所在章节序号在 [from, to] 内才保留。
-    chapter_from/to 为 0 或空表示不限。
-    返回章节序号（1 起，0 表示无章节）。
-    """
-    if not ranges:
-        return 0
-    chapter_idx = 0
-    for i, r in enumerate(ranges):
-        if r["start"] <= chunk_start:
-            chapter_idx = i + 1
-        else:
-            break
-    return chapter_idx
+    """JS buildChunks 章节过滤。"""
+    return analysis_core.compute_chunk_index_by_chapter(ranges, chunk_start, chapter_from, chapter_to)
 
 
 class ProjectTextIn(BaseModel):
@@ -918,9 +778,7 @@ class ProjectTextOut(BaseModel):
 
 def _canonical_direction(source: str, target: str, label_of: dict):
     """按人物名字典序规范化边方向——A→B 和 B→A 落到同一条边。"""
-    a = (label_of.get(source, source), source)
-    b = (label_of.get(target, target), target)
-    return (source, target) if a <= b else (target, source)
+    return analysis_core.canonical_direction(source, target, label_of)
 
 
 # ==================== 项目接口 ====================
@@ -2704,6 +2562,24 @@ def delete_task_endpoint(pid: str, tid: str):
     finally:
         conn.close()
     return {"status": "success", "taskId": tid}
+
+
+# ==================== v27: Inject dependencies into task_engine ====================
+# Must be called after all function definitions (_analyze_with_llm, _lookup_llm_model, etc.)
+# so that the references are valid.
+task_engine.configure(
+    get_db=get_db,
+    analyze_with_llm=_analyze_with_llm,
+    lookup_llm_model=_lookup_llm_model,
+    project_text_or_404=_project_text_or_404,
+    llm_request_timeout=LLM_REQUEST_TIMEOUT,
+)
+
+# v27: on boot, mark queued/running/paused tasks as interrupted.
+try:
+    task_engine.mark_stale_tasks_interrupted()
+except Exception as _e:
+    print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
 
 
 if __name__ == "__main__":

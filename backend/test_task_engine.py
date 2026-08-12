@@ -20,9 +20,16 @@ from unittest import mock
 
 
 def _make_project(client, name):
-    res = client.post("/api/projects", json={"name": name})
-    assert res.status_code == 200, res.text
-    return res.json()["id"]
+    # Retry with unique suffix if name collision occurs
+    import secrets as _secrets
+    for _ in range(3):
+        res = client.post("/api/projects", json={"name": name})
+        if res.status_code == 200:
+            return res.json()["id"]
+        if res.status_code == 409:
+            name = f"{name}-{_secrets.token_hex(4)}"
+            continue
+    assert False, f"Failed to create project: {res.text}"
 
 
 def _put_text(client, pid, text, encoding="utf-8"):
@@ -78,6 +85,9 @@ class TaskEngineApiTest(unittest.TestCase):
     def setUp(self):
         from fastapi.testclient import TestClient
         import main
+        import task_engine as _te
+        # Store module reference on the class so test methods can use it.
+        TaskEngineApiTest.task_engine = _te
         self.client = TestClient(main.app)
         self.pid = _make_project(self.client, f"engine-{id(self)}")
         self.llm_id = _register_llm(self.client, "m1")
@@ -86,12 +96,10 @@ class TaskEngineApiTest(unittest.TestCase):
         r = _put_text(self.client, self.pid, self.text)
         self.assertEqual(r.status_code, 200, r.text)
         # Reset engine state between tests.
-        import task_engine
-        task_engine.RUNNERS.clear()
+        _te.RUNNERS.clear()
 
     def tearDown(self):
-        import task_engine
-        task_engine.RUNNERS.clear()
+        self.task_engine.RUNNERS.clear()
 
     # -------- remap_indexes unit tests --------
 
@@ -167,14 +175,14 @@ class TaskEngineApiTest(unittest.TestCase):
         r = _put_text(self.client, self.pid, big_text)
         self.assertEqual(r.status_code, 200, r.text)
 
-        import main
+        import task_engine
         from main import AnalyzeResponse
 
         async def fake_analyze(req):
             await asyncio.sleep(0.5)
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res1 = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -240,7 +248,7 @@ class TaskEngineApiTest(unittest.TestCase):
             await asyncio.sleep(0.5)
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -303,7 +311,7 @@ class TaskEngineApiTest(unittest.TestCase):
                 edges=[AnalyzeEdge(source="x", target="x", label="self")],  # will be skipped by source==target
             )
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -351,7 +359,7 @@ class TaskEngineApiTest(unittest.TestCase):
             # After 3, succeed
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -387,7 +395,7 @@ class TaskEngineApiTest(unittest.TestCase):
                 raise Fake503("upstream busy")
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -422,7 +430,7 @@ class TaskEngineApiTest(unittest.TestCase):
                 raise Fake429("rate limited by upstream")
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -460,18 +468,15 @@ class TaskEngineApiTest(unittest.TestCase):
         """v28.1: plain exceptions (no .detail) must not surface literal "None"."""
         import task_engine
 
-        class _Req:
-            def __init__(self, **kw):
-                self.__dict__.update(kw)
-
         async def boom(req):
             raise ValueError("boom from upstream analysis")
 
-        result = _run_async(task_engine._process_chunk(
-            _Req, boom, idx=5, chunk_size=1000, chunk_text="some text",
-            chapter="", llm_model_id="m", system_prompt="p",
-            llm_request_timeout=5.0,
-        ))
+        with mock.patch.object(task_engine, "_analyze_with_llm", boom):
+            result = _run_async(task_engine._process_chunk(
+                idx=5, chunk_size=1000, chunk_text="some text",
+                chapter="", llm_model_id="m", system_prompt="p",
+                llm_request_timeout=5.0,
+            ))
         self.assertFalse(result["ok"])
         self.assertEqual(result["status_code"], 500)
         self.assertTrue(result["message"])
@@ -481,10 +486,6 @@ class TaskEngineApiTest(unittest.TestCase):
     def test_process_chunk_detail_dict_uses_detail_message(self):
         """v28.1: dict .detail keeps using detail.message (existing behavior)."""
         import task_engine
-
-        class _Req:
-            def __init__(self, **kw):
-                self.__dict__.update(kw)
 
         class WithDetail(Exception):
             status_code = 422
@@ -496,11 +497,12 @@ class TaskEngineApiTest(unittest.TestCase):
         async def boom(req):
             raise WithDetail()
 
-        result = _run_async(task_engine._process_chunk(
-            _Req, boom, idx=3, chunk_size=1000, chunk_text="some text",
-            chapter="", llm_model_id="m", system_prompt="p",
-            llm_request_timeout=5.0,
-        ))
+        with mock.patch.object(task_engine, "_analyze_with_llm", boom):
+            result = _run_async(task_engine._process_chunk(
+                idx=3, chunk_size=1000, chunk_text="some text",
+                chapter="", llm_model_id="m", system_prompt="p",
+                llm_request_timeout=5.0,
+            ))
         self.assertFalse(result["ok"])
         self.assertEqual(result["status_code"], 422)
         self.assertEqual(result["message"], "detail says rejected")
@@ -518,7 +520,7 @@ class TaskEngineApiTest(unittest.TestCase):
             await asyncio.sleep(0.5)
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -562,7 +564,7 @@ class TaskEngineApiTest(unittest.TestCase):
             await asyncio.sleep(0.5)
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -594,7 +596,7 @@ class TaskEngineApiTest(unittest.TestCase):
         async def fake_analyze(req):
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -622,7 +624,7 @@ class TaskEngineApiTest(unittest.TestCase):
         async def fake_analyze(req):
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             # old chunkSize=1000 -> new=500 -> each old index covers 2 new indexes.
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
@@ -668,7 +670,7 @@ class TaskEngineApiTest(unittest.TestCase):
             seen.append(req.chunk_index)
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -700,7 +702,7 @@ class TaskEngineApiTest(unittest.TestCase):
             seen.append(req.chunk_index)
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -735,7 +737,7 @@ class TaskEngineApiTest(unittest.TestCase):
             seen.append(req.chunk_index)
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             # old=1000, new=500：旧 {0} 覆盖新 {0,1}，且 start_index=2 之前均补跑
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
@@ -820,7 +822,7 @@ class TaskEngineApiTest(unittest.TestCase):
             await asyncio.sleep(0.5)
             return AnalyzeResponse(nodes=[], edges=[])
 
-        with mock.patch.object(main, "_analyze_with_llm", side_effect=fake_analyze):
+        with mock.patch.object(self.task_engine, "_analyze_with_llm", fake_analyze):
             res = self.client.post(
                 f"/api/projects/{self.pid}/tasks",
                 json={
@@ -1136,17 +1138,14 @@ class AutoRetryTest(unittest.TestCase):
             "chapter_from": "",
             "chapter_to": "",
         }
+        fake_conn = mock.MagicMock()
         with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
              mock.patch.object(task_engine, "update_task_status") as upd_status, \
              mock.patch.object(task_engine, "RUNNERS", {}), \
              mock.patch.object(task_engine, "submit_run_task") as submit, \
-             mock.patch.object(task_engine, "import_module", side_effect=ImportError) if False else mock.MagicMock():
-            # patch _project_text_or_404 / _detect_chapter_ranges via main module
-            with mock.patch("main.get_db") as get_db, \
-                 mock.patch("main._project_text_or_404", return_value="text"), \
-                 mock.patch("main._detect_chapter_ranges", return_value=[]):
-                get_db.return_value = mock.MagicMock()
-                task_engine._finalize("task-x", runner, 2)
+             mock.patch.object(task_engine, "_get_db", return_value=fake_conn), \
+             mock.patch.object(task_engine, "_project_text_or_404", return_value="text"):
+            task_engine._finalize("task-x", runner, 2)
         # 关键断言：submit_run_task 被调用，retry_indexes = [3, 7]
         self.assertEqual(submit.call_count, 1)
         kwargs = submit.call_args.kwargs
@@ -1262,15 +1261,14 @@ class AutoRetryTest(unittest.TestCase):
             "chapter_from": "",
             "chapter_to": "",
         }
+        fake_conn = mock.MagicMock()
         with mock.patch.object(task_engine, "fetch_task_row", return_value=row), \
              mock.patch.object(task_engine, "update_task_status"), \
              mock.patch.object(task_engine, "RUNNERS", {}), \
-             mock.patch.object(task_engine, "submit_run_task") as submit:
-            with mock.patch("main.get_db") as get_db, \
-                 mock.patch("main._project_text_or_404", return_value="text"), \
-                 mock.patch("main._detect_chapter_ranges", return_value=[]):
-                get_db.return_value = mock.MagicMock()
-                task_engine._finalize("task-x", runner, 3)
+             mock.patch.object(task_engine, "submit_run_task") as submit, \
+             mock.patch.object(task_engine, "_get_db", return_value=fake_conn), \
+             mock.patch.object(task_engine, "_project_text_or_404", return_value="text"):
+            task_engine._finalize("task-x", runner, 3)
         self.assertEqual(submit.call_count, 1)
         # 去重：retry_indexes = [3, 7]
         self.assertEqual(submit.call_args.kwargs["retry_indexes"], [3, 7])
