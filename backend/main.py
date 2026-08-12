@@ -65,6 +65,12 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 import progress_repository
 import task_engine
 
+# Task 2: delegate connection creation to db.py
+try:
+    from backend import db as db_helper
+except ImportError:
+    import db as db_helper
+
 app = FastAPI()
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
@@ -168,21 +174,9 @@ def _connect():
     """建立一条配置好的连接。不做 schema 检查——init_db() 用它，避免与 get_db() 递归。
 
     ⚠️ isolation_level=None 是 v6 Fix-6（FK 真正生效）的前提，不要删。
+    Task 2：PRAGMA 设置委托给 db_helper.get_connection()，统一管理。
     """
-    conn = sqlite3.connect(DB_FILE, isolation_level=None, timeout=DB_TIMEOUT)
-    conn.row_factory = sqlite3.Row
-    # 顺序有讲究：busy_timeout 必须先设，否则下面的 journal_mode 在有并发写时
-    # 会立刻 SQLITE_BUSY 而不是等待。
-    conn.execute(f"PRAGMA busy_timeout = {int(DB_TIMEOUT * 1000)}")
-    # SQLite 的 foreign_keys 是 per-connection 设置，必须每次新连接都显式打开。
-    conn.execute("PRAGMA foreign_keys = ON")
-    # journal_mode 是持久化设置（写在库 header 里），正常情况下这里是一次确认性读写。
-    # 但若库文件刚被重建过，这一句能把它拉回 WAL。拿不到锁时不应让整条连接失败。
-    try:
-        conn.execute("PRAGMA journal_mode = WAL")
-    except sqlite3.OperationalError as e:
-        print(f"⚠️ v9.1-Fix-1：连接期设置 journal_mode=WAL 失败（忽略）: {e}", flush=True)
-    return conn
+    return db_helper.get_connection(DB_FILE)
 
 
 def get_db():
