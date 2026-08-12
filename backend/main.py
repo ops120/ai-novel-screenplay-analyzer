@@ -64,8 +64,23 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
+from contextlib import asynccontextmanager
+import job_runner
+from repositories.jobs import init_jobs_schema
+from api_v1.router import router as v1_router
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app):
+    # Startup: start the background job runner
+    await job_runner.start_runner(get_db)
+    yield
+    # Shutdown: stop the runner gracefully
+    await job_runner.stop_runner()
+
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(v1_router, prefix="/api/v1")
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -320,6 +335,9 @@ def init_db():
 
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
+
+        # Task 9: durable AnalysisJob tables (schema owned by repositories.jobs).
+        init_jobs_schema(conn)
 
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
