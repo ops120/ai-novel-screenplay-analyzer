@@ -1,0 +1,2152 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "FastAPI",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/projects": {
+      "get": {
+        "summary": "List Projs",
+        "operationId": "list_projs_api_projects_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Add Proj",
+        "description": "Fix-3：新建项目 ID 用 secrets.token_urlsafe(16)（22 字符 base64，128-bit 熵）。\nv20.2：INSERT 前先 SELECT 检查重名，命中返回 409。不改 DB schema（避免迁移风险）。\nv26：写入 description；命名列写以兼容后续 ALTER TABLE 扩列。",
+        "operationId": "add_proj_api_projects_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}": {
+      "delete": {
+        "summary": "Delete Proj",
+        "description": "删除项目及其所有数据。Fix-3：兼容旧 hex ID 与新 22 字符 ID。",
+        "operationId": "delete_proj_api_projects__pid__delete",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Rename Proj",
+        "description": "更新项目。Fix-3：兼容两种 ID 格式。\nv20.2：name 重名检查保留（排除自身），命中返回 409。\nv26：name 为空字符串时保持原值（不触发重名检查）；description 始终按调用方传入值更新。",
+        "operationId": "rename_proj_api_projects__pid__put",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/data": {
+      "get": {
+        "summary": "Get Data",
+        "operationId": "get_data_api_projects__pid__data_get",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/text": {
+      "put": {
+        "summary": "Put Project Text",
+        "description": "v26.1：上传项目原文。前端只持 meta；分析/续跑按 project_id 走 project_text。\n\n- 64MB 字节上限（与 task-progress 通道一致；中文 UTF-8 ≈ 2200w 字符）\n- 若项目不存在 → 404（FK 不会静默吃掉，由路由显式校验）\n- 重复 PUT：覆盖式 UPSERT",
+        "operationId": "put_project_text_api_projects__pid__text_put",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectTextIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Put Project Text Api Projects  Pid  Text Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Get Project Text",
+        "description": "v26.1：读取项目原文（按需拉取，前端不应默认持有全文）。",
+        "operationId": "get_project_text_api_projects__pid__text_get",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTextOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/chunk-metas": {
+      "get": {
+        "summary": "Get Chunk Metas",
+        "description": "v26.2：大文本模式切片元数据。前端只持 meta，按 chunkIndex 增量请求。\n\n- 加载 project_text，按 Python 移植的章节识别（与 JS chapterSplitter.js 100% 对齐）扫描 chapters。\n- 计算 total = ceil(chars / chunk_size)；chapter_from/chapter_to 过滤后保留在范围内的 chunkIndex。\n- 返回 { status, total, chunkSize, chars, chunkMetas: [{chunkIndex, chapter}] }（不含文本）。\n- 项目不存在或未导入原文 → 404。",
+        "operationId": "get_chunk_metas_api_projects__pid__chunk_metas_get",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          },
+          {
+            "name": "chunk_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 500,
+              "title": "Chunk Size"
+            }
+          },
+          {
+            "name": "chapter_from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Chapter From"
+            }
+          },
+          {
+            "name": "chapter_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Chapter To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Chunk Metas Api Projects  Pid  Chunk Metas Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/failure": {
+      "get": {
+        "summary": "Get Project Failure",
+        "description": "v26.3：读失败记录。无记录 → 404。\n不存在项目 → 404（FK 约束不会静默吞）。",
+        "operationId": "get_project_failure_api_projects__pid__failure_get",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Project Failure Api Projects  Pid  Failure Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Put Project Failure",
+        "description": "v26.3：upsert 失败记录。\n- 不存在项目 → 404\n- chunks 序列化为 JSON 后存",
+        "operationId": "put_project_failure_api_projects__pid__failure_put",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectFailureIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Put Project Failure Api Projects  Pid  Failure Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Project Failure",
+        "description": "v26.3：清空失败记录。幂等——无记录也返回成功。\n不存在项目 → 404（保持与其他 /failure 端点一致）。",
+        "operationId": "delete_project_failure_api_projects__pid__failure_delete",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/chapters": {
+      "get": {
+        "summary": "Get Project Chapters",
+        "description": "v26.4：返回项目的章节范围（用于前端章节选择器）。\n\n- 加载 project_text，按 Python 移植的章节识别扫描。\n- 返回 { status, projectId, ranges: [{chapter, start}], count }。\n- 项目不存在 → 404。\n- 项目无原文 → 200 但 ranges=[]（不报错，让前端兜底）。",
+        "operationId": "get_project_chapters_api_projects__pid__chapters_get",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Project Chapters Api Projects  Pid  Chapters Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/cleanup": {
+      "post": {
+        "summary": "Cleanup Duplicates",
+        "description": "清理重复节点和孤立边（含 A→B/B→A 反向重复合并）。",
+        "operationId": "cleanup_duplicates_api_projects__pid__cleanup_post",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/aliases": {
+      "get": {
+        "summary": "List Aliases",
+        "operationId": "list_aliases_api_projects__pid__aliases_get",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Add Alias",
+        "operationId": "add_alias_api_projects__pid__aliases_post",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AliasIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/aliases/{alias_id}": {
+      "delete": {
+        "summary": "Delete Alias",
+        "operationId": "delete_alias_api_projects__pid__aliases__alias_id__delete",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          },
+          {
+            "name": "alias_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Alias Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/analyze": {
+      "post": {
+        "summary": "Analyze",
+        "description": "Fix-1：请求体只接 model_id（已注册 llm_models.id）+ text，不再接 base_url/api_key。\nmodel_id 必须是 _call_llm 可查到的行；缺失时由 _lookup_llm_model 抛 422。\n\nv8-Fix-5：错误码统一，与 /llm-models/test 同步：\n  - model_not_registered → 422（HTTPException 由 _lookup_llm_model 抛出，重抛）\n  - timeout             → 504（asyncio.wait 超时）\n  - upstream_error      → 502（OpenAI/网络异常）\n  - 其他                → 500（DB 写入异常等内部错误）",
+        "operationId": "analyze_api_projects__pid__analyze_post",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnalyzeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/export": {
+      "get": {
+        "summary": "Export P",
+        "description": "Fix-5：默认密文导出（{encrypted: True, data: \"<fernet_blob>\"}）。\n仅当客户端显式 ?format=plaintext 才返明文——防止备份云同步泄露人物关系。",
+        "operationId": "export_p_api_projects__pid__export_get",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "encrypted",
+              "title": "Format"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/import": {
+      "post": {
+        "summary": "Import P",
+        "description": "v8-Fix-4：body 大小检查已上移到 limit_body_size 中间件（防 chunked 绕过），\n这里 request.body() 直接拿到的是中间件已读且缓存的字节，不再重复检查。",
+        "operationId": "import_p_api_projects_import_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/task-progress": {
+      "get": {
+        "summary": "List Task Progress",
+        "description": "列出全部 active 进度断点（轻量，不含 text）。刷新初始化时用。",
+        "operationId": "list_task_progress_api_task_progress_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TaskProgressListItem"
+                  },
+                  "type": "array",
+                  "title": "Response List Task Progress Api Task Progress Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/task-progress/{project_id}": {
+      "get": {
+        "summary": "Get Task Progress",
+        "description": "单条进度详情（含 text）。用户点击「继续」时再拉，避免列表阶段拉大文本。",
+        "operationId": "get_task_progress_api_task_progress__project_id__get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskProgressDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Put Task Progress",
+        "description": "落盘或更新炼化进度断点（含整篇原文）。\n\n专用 64MB 通道（见 _body_size_limit_for）。任务开始时必须先成功落盘，\n再发送 LLM analyze 请求 —— 否则刷新就丢进度。",
+        "operationId": "put_task_progress_api_task_progress__project_id__put",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskProgressIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "summary": "Patch Task Progress",
+        "description": "只更新 lastCompleted；progress_repository.update_progress 用 MAX 兜单调不回退。\n\n业务约束：\n  - 不重传整篇原文（已写在 PUT 里，刷新时再补）\n  - 单调不回退（避免乱序到达导致 lastCompleted 倒退）\n  - 不存在的记录返 404",
+        "operationId": "patch_task_progress_api_task_progress__project_id__patch",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskProgressPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Task Progress",
+        "description": "删除某项目的进度断点（任务完成/用户放弃时调用）。",
+        "operationId": "delete_task_progress_api_task_progress__project_id__delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/llm-models": {
+      "get": {
+        "summary": "List Llm Models",
+        "description": "获取所有 LLM 模型配置（不含 api_key）",
+        "operationId": "list_llm_models_api_llm_models_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LLMModelOut"
+                  },
+                  "type": "array",
+                  "title": "Response List Llm Models Api Llm Models Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Add Llm Model",
+        "description": "添加新的 LLM 模型配置（密钥入库；响应不回显）。\nv8-Fix-1：api_key 必传——Optional 是为了 PUT 路径「保留原密钥」的契约，\n新建模型不提供 api_key 是业务错误，必须 422 而非 IntegrityError。",
+        "operationId": "add_llm_model_api_llm_models_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LLMModel"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/llm-models/{model_id}": {
+      "put": {
+        "summary": "Update Llm Model",
+        "description": "更新 LLM 模型配置。\nv8-Fix-1：api_key 为 None / 空串 → 保留库中既有密钥；非空 → 更新。\n修 LLMManager.handleEdit：前端 LLMModelOut 剥了 api_key，PUT body 中该字段是\nundefined/缺失，被 Pydantic 解析为 None；以前会因为 required str 422 missing。",
+        "operationId": "update_llm_model_api_llm_models__model_id__put",
+        "parameters": [
+          {
+            "name": "model_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Model Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LLMModel"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Llm Model",
+        "operationId": "delete_llm_model_api_llm_models__model_id__delete",
+        "parameters": [
+          {
+            "name": "model_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Model Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Get Llm Model",
+        "description": "获取单个 LLM 模型配置（不含 api_key）",
+        "operationId": "get_llm_model_api_llm_models__model_id__get",
+        "parameters": [
+          {
+            "name": "model_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Model Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LLMModelOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/llm-models/test": {
+      "post": {
+        "summary": "Test Llm Model",
+        "description": "Fix-1 + Fix-9：测试 LLM 连接。\n- 必须传已注册的 model_id（TestLLMRequest.extra=\"forbid\" 阻止 base_url/api_key 注入）。\n- model_id 未注册 → 422（明确语义：让前端去「模型管理」先注册）。\n- LLM 上游错误 → 502（Bad Gateway）。\n- 超时 → 504（Gateway Timeout）。",
+        "operationId": "test_llm_model_api_llm_models_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestLLMRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/llm-models/default": {
+      "get": {
+        "summary": "Get Default Model",
+        "description": "获取默认 LLM 模型（不含 api_key）",
+        "operationId": "get_default_model_api_llm_models_default_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/LLMModelOut"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Get Default Model Api Llm Models Default Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/tasks": {
+      "post": {
+        "summary": "Create Task Endpoint",
+        "description": "Create a new analysis task and launch the engine.\n\n409 if any task in queued/running/paused exists for the project.",
+        "operationId": "create_task_endpoint_api_projects__pid__tasks_post",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskCreateIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Task Endpoint Api Projects  Pid  Tasks Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List Tasks Endpoint",
+        "description": "List all tasks for a project (light: no full text).",
+        "operationId": "list_tasks_endpoint_api_projects__pid__tasks_get",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Tasks Endpoint Api Projects  Pid  Tasks Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/{task_id}/retry": {
+      "post": {
+        "summary": "Retry Task Endpoint",
+        "description": "v2.7: retry reuses the same task row. Only allowed when the task is in\n{failed, interrupted} and failed_indexes is non-empty.",
+        "operationId": "retry_task_endpoint_api_tasks__task_id__retry_post",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Retry Task Endpoint Api Tasks  Task Id  Retry Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{pid}/tasks/{tid}": {
+      "patch": {
+        "summary": "Patch Task Endpoint",
+        "description": "Action dispatcher: pause|resume|cancel|set_concurrency.",
+        "operationId": "patch_task_endpoint_api_projects__pid__tasks__tid__patch",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          },
+          {
+            "name": "tid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskPatchIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Patch Task Endpoint Api Projects  Pid  Tasks  Tid  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Task Endpoint",
+        "description": "Cancel + delete a task row.",
+        "operationId": "delete_task_endpoint_api_projects__pid__tasks__tid__delete",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          },
+          {
+            "name": "tid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Task Endpoint Api Projects  Pid  Tasks  Tid  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AliasIn": {
+        "properties": {
+          "alias_label": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Alias Label",
+            "default": ""
+          },
+          "main_label": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Main Label",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "AliasIn"
+      },
+      "AnalyzeRequest": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 200000,
+            "title": "Text",
+            "default": ""
+          },
+          "model_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Model Id"
+          },
+          "system_prompt": {
+            "type": "string",
+            "maxLength": 20000,
+            "title": "System Prompt",
+            "default": ""
+          },
+          "chunk_index": {
+            "type": "integer",
+            "maximum": 100000.0,
+            "minimum": 0.0,
+            "title": "Chunk Index",
+            "default": 0
+          },
+          "chunk_size": {
+            "type": "integer",
+            "maximum": 20000.0,
+            "minimum": 0.0,
+            "title": "Chunk Size",
+            "default": 0
+          },
+          "chunk_chapter": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Chunk Chapter",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "model_id"
+        ],
+        "title": "AnalyzeRequest",
+        "description": "Fix-1：analyze 只接受 model_id（已注册的 llm_models.id）+ text + system_prompt。\n不再有 api_key/base_url 字段——彻底切断「客户端可控 base_url + 后端密钥」外发链路。\nv15：新增可选 chunk_index / chunk_size，从客户端透传用于把章节与切片对齐。\nv19：新增可选 chunk_chapter，前端扫描章节边界后注入的当前章节名——\nLLM 若漏填 node.chapter / edge.chapter，写入路径用它兜底，\n确保「未标注章节」徽章不会因为 LLM 偷懒而泛滥。"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "LLMModel": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Name"
+          },
+          "protocol": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Protocol"
+          },
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          },
+          "base_url": {
+            "type": "string",
+            "maxLength": 512,
+            "title": "Base Url"
+          },
+          "model_id": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Model Id"
+          },
+          "is_default": {
+            "type": "boolean",
+            "title": "Is Default",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "protocol",
+          "base_url",
+          "model_id"
+        ],
+        "title": "LLMModel",
+        "description": "v8-Fix-1：api_key 改 Optional[str]=None。\n- POST：必传（业务上注册新模型必须提供密钥），缺失时由 add_llm_model 抛 422。\n- PUT：可选，缺失/空串 → 保留库中既有 api_key（修 LLMManager.handleEdit 契约：\n  前端 LLMModelOut 不含 api_key，PUT body 中该字段是 undefined）。"
+      },
+      "LLMModelOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "protocol": {
+            "type": "string",
+            "title": "Protocol"
+          },
+          "base_url": {
+            "type": "string",
+            "title": "Base Url"
+          },
+          "model_id": {
+            "type": "string",
+            "title": "Model Id"
+          },
+          "is_default": {
+            "type": "boolean",
+            "title": "Is Default",
+            "default": false
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "has_api_key": {
+            "type": "boolean",
+            "title": "Has Api Key",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "protocol",
+          "base_url",
+          "model_id"
+        ],
+        "title": "LLMModelOut",
+        "description": "对外响应模型——不含 api_key 字段，密钥永远不会离开后端。"
+      },
+      "ProjectFailureIn": {
+        "properties": {
+          "chunkSize": {
+            "type": "integer",
+            "maximum": 20000.0,
+            "minimum": 1.0,
+            "title": "Chunksize"
+          },
+          "totalChunks": {
+            "type": "integer",
+            "maximum": 10000000.0,
+            "minimum": 0.0,
+            "title": "Totalchunks",
+            "default": 0
+          },
+          "chunks": {
+            "items": {},
+            "type": "array",
+            "title": "Chunks"
+          },
+          "chapterFrom": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Chapterfrom",
+            "default": ""
+          },
+          "chapterTo": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Chapterto",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "chunkSize"
+        ],
+        "title": "ProjectFailureIn",
+        "description": "v26.3：PUT /api/projects/{pid}/failure 入参。\nchunks 是 [{chunkIndex, message, status?}] 数组（JSON 序列化）。"
+      },
+      "ProjectIn": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Name",
+            "default": ""
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 2000,
+            "title": "Description",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "ProjectIn",
+        "description": "v26：项目创建 / 更新入参。\n\n- name：必填，保持 v20.2 行为；\n- description：可选；创建 / 更新时写入，旧库已默认空串。前端通过 name=\"\"\n  表达「不修改名称」（PUT 路径）。"
+      },
+      "ProjectTextIn": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 64000000,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "encoding": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Encoding",
+            "default": "utf-8"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "ProjectTextIn",
+        "description": "v26.1：PUT /api/projects/{pid}/text 入参。原文大小上限 64MB（与进度断点对齐）。"
+      },
+      "ProjectTextOut": {
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "title": "Projectid"
+          },
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "chars": {
+            "type": "integer",
+            "title": "Chars"
+          },
+          "encoding": {
+            "type": "string",
+            "title": "Encoding"
+          },
+          "updatedAt": {
+            "type": "integer",
+            "title": "Updatedat"
+          }
+        },
+        "type": "object",
+        "required": [
+          "projectId",
+          "text",
+          "chars",
+          "encoding",
+          "updatedAt"
+        ],
+        "title": "ProjectTextOut",
+        "description": "v26.1：GET /api/projects/{pid}/text 响应（前端预览用，按需取前 1-2 万字更轻）。"
+      },
+      "TaskCreateIn": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "pattern": "^(analyze|continue|retry)$",
+            "title": "Kind",
+            "default": "analyze"
+          },
+          "chunk_size": {
+            "type": "integer",
+            "maximum": 20000.0,
+            "minimum": 1.0,
+            "title": "Chunk Size"
+          },
+          "concurrency": {
+            "type": "integer",
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Concurrency",
+            "default": 3
+          },
+          "llm_model_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Llm Model Id"
+          },
+          "system_prompt": {
+            "type": "string",
+            "maxLength": 20000,
+            "title": "System Prompt",
+            "default": ""
+          },
+          "chapter_from": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Chapter From",
+            "default": ""
+          },
+          "chapter_to": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Chapter To",
+            "default": ""
+          },
+          "start_index": {
+            "type": "integer",
+            "maximum": 10000000.0,
+            "minimum": 0.0,
+            "title": "Start Index",
+            "default": 0
+          },
+          "old_chunk_size": {
+            "type": "integer",
+            "maximum": 20000.0,
+            "minimum": 0.0,
+            "title": "Old Chunk Size",
+            "default": 0
+          },
+          "failure_indexes": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Failure Indexes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chunk_size",
+          "llm_model_id"
+        ],
+        "title": "TaskCreateIn",
+        "description": "POST /api/projects/{pid}/tasks 入参。"
+      },
+      "TaskPatchIn": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "pattern": "^(pause|resume|cancel|set_concurrency)$",
+            "title": "Action"
+          },
+          "concurrency": {
+            "type": "integer",
+            "maximum": 8.0,
+            "minimum": 0.0,
+            "title": "Concurrency",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "title": "TaskPatchIn",
+        "description": "PATCH /api/projects/{pid}/tasks/{tid} 入参。"
+      },
+      "TaskProgressDetail": {
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "title": "Projectid"
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
+          "timestamp": {
+            "type": "integer",
+            "title": "Timestamp"
+          },
+          "totalChunks": {
+            "type": "integer",
+            "title": "Totalchunks"
+          },
+          "lastCompleted": {
+            "type": "integer",
+            "title": "Lastcompleted"
+          },
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "chunkSize": {
+            "type": "integer",
+            "title": "Chunksize"
+          },
+          "concurrency": {
+            "type": "integer",
+            "title": "Concurrency"
+          },
+          "llmModelName": {
+            "type": "string",
+            "title": "Llmmodelname"
+          },
+          "chapterFrom": {
+            "type": "string",
+            "title": "Chapterfrom"
+          },
+          "chapterTo": {
+            "type": "string",
+            "title": "Chapterto"
+          }
+        },
+        "type": "object",
+        "required": [
+          "projectId",
+          "active",
+          "timestamp",
+          "totalChunks",
+          "lastCompleted",
+          "text",
+          "chunkSize",
+          "concurrency",
+          "llmModelName",
+          "chapterFrom",
+          "chapterTo"
+        ],
+        "title": "TaskProgressDetail",
+        "description": "GET /api/task-progress/{id} 单条详情：含 text。"
+      },
+      "TaskProgressIn": {
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "title": "Active",
+            "default": true
+          },
+          "timestamp": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timestamp"
+          },
+          "totalChunks": {
+            "type": "integer",
+            "maximum": 10000000.0,
+            "minimum": 0.0,
+            "title": "Totalchunks"
+          },
+          "lastCompleted": {
+            "type": "integer",
+            "maximum": 10000000.0,
+            "minimum": 0.0,
+            "title": "Lastcompleted",
+            "default": 0
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 30000000,
+            "title": "Text",
+            "default": ""
+          },
+          "chunkSize": {
+            "type": "integer",
+            "maximum": 20000.0,
+            "minimum": 1.0,
+            "title": "Chunksize"
+          },
+          "concurrency": {
+            "type": "integer",
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Concurrency",
+            "default": 3
+          },
+          "llmModelName": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Llmmodelname",
+            "default": ""
+          },
+          "chapterFrom": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Chapterfrom",
+            "default": ""
+          },
+          "chapterTo": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Chapterto",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "totalChunks",
+          "chunkSize"
+        ],
+        "title": "TaskProgressIn",
+        "description": "PUT /api/task-progress/{project_id} 入参。承载整篇原文，最大 64MB。\n\n字段命名沿用前端 camelCase，路由内手工转 snake_case 喂给 progress_repository，\n避免别名带来的可读性损失。extra=\"ignore\" 兜底，防止 LLMManager 误把无关字段塞进来。"
+      },
+      "TaskProgressListItem": {
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "title": "Projectid"
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
+          "timestamp": {
+            "type": "integer",
+            "title": "Timestamp"
+          },
+          "totalChunks": {
+            "type": "integer",
+            "title": "Totalchunks"
+          },
+          "lastCompleted": {
+            "type": "integer",
+            "title": "Lastcompleted"
+          },
+          "chunkSize": {
+            "type": "integer",
+            "title": "Chunksize"
+          },
+          "concurrency": {
+            "type": "integer",
+            "title": "Concurrency"
+          },
+          "llmModelName": {
+            "type": "string",
+            "title": "Llmmodelname"
+          },
+          "chapterFrom": {
+            "type": "string",
+            "title": "Chapterfrom"
+          },
+          "chapterTo": {
+            "type": "string",
+            "title": "Chapterto"
+          }
+        },
+        "type": "object",
+        "required": [
+          "projectId",
+          "active",
+          "timestamp",
+          "totalChunks",
+          "lastCompleted",
+          "chunkSize",
+          "concurrency",
+          "llmModelName",
+          "chapterFrom",
+          "chapterTo"
+        ],
+        "title": "TaskProgressListItem",
+        "description": "GET /api/task-progress 列表项：不含 text（轻量，避免一次拉全文）。"
+      },
+      "TaskProgressPatch": {
+        "properties": {
+          "lastCompleted": {
+            "type": "integer",
+            "maximum": 10000000.0,
+            "minimum": 0.0,
+            "title": "Lastcompleted"
+          }
+        },
+        "type": "object",
+        "required": [
+          "lastCompleted"
+        ],
+        "title": "TaskProgressPatch",
+        "description": "PATCH /api/task-progress/{project_id} 入参：仅更新 lastCompleted。"
+      },
+      "TestLLMRequest": {
+        "properties": {
+          "model_id": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Model Id",
+            "description": "inline 时为上游模型名；registered 时为 llm_models.id",
+            "default": ""
+          },
+          "api_key": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Api Key",
+            "default": ""
+          },
+          "base_url": {
+            "type": "string",
+            "maxLength": 500,
+            "title": "Base Url",
+            "default": ""
+          },
+          "protocol": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Protocol",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "TestLLMRequest",
+        "description": "v29：支持 inline 凭证测试——「添加新模型」时不必先保存即可验证自定义 baseurl / API Key。\n\n- api_key + base_url + protocol + model_id 都非空 → inline 模式：直接用请求中的凭证测试，\n  此时 model_id 作为上游模型名（不是 llm_models.id）。\n- 否则 → registered 模式：按 model_id 在 llm_models 中查找（向后兼容旧调用方）。"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    }
+  }
+}
