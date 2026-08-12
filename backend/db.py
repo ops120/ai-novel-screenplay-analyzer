@@ -1,59 +1,27 @@
-"""Database connection helper with safe defaults.
+"""Shared database connection helper for platform services.
 
-Every connection returned by get_connection() sets:
-  PRAGMA busy_timeout=30000
-  PRAGMA foreign_keys=ON
-  PRAGMA journal_mode=WAL
-
-Usage:
-    from backend.db import get_connection
-    conn = get_connection(db_path)
-    try:
-        ...
-    finally:
-        conn.close()
+Extracted from main.py to allow repositories and services to access the DB
+without importing main at module level (which would trigger app creation,
+background threads, and schema init on import).
 """
 
-import sqlite3
 import os
+import sqlite3
 
-# Default PRAGMA values
-BUSY_TIMEOUT_MS = 30000
-DB_TIMEOUT_SECONDS = 30.0
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+_DEFAULT_DB = os.path.join(PROJECT_ROOT, "storymap.db")
+DB_FILE = os.path.abspath(os.environ.get("STORYMAP_DB", _DEFAULT_DB))
+DB_TIMEOUT = float(os.environ.get("STORYMAP_DB_TIMEOUT", "30"))
 
 
-def get_connection(db_path: str, *, readonly: bool = False) -> sqlite3.Connection:
-    """Return a configured sqlite3 connection with safe PRAGMA defaults.
-
-    Args:
-        db_path: Absolute path to the SQLite database file.
-        readonly: If True, open in immutable mode (no writes possible).
-
-    Returns:
-        A sqlite3.Connection with row_factory=sqlite3.Row and PRAGMAs applied.
-    """
-    if readonly:
-        uri = f"file:{db_path}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, isolation_level=None,
-                                timeout=DB_TIMEOUT_SECONDS)
-    else:
-        conn = sqlite3.connect(db_path, isolation_level=None,
-                               timeout=DB_TIMEOUT_SECONDS)
+def get_connection() -> sqlite3.Connection:
+    """Open a configured SQLite connection (WAL, FK on, row_factory)."""
+    conn = sqlite3.connect(DB_FILE, isolation_level=None, timeout=DB_TIMEOUT)
     conn.row_factory = sqlite3.Row
-    _apply_pragmas(conn)
-    return conn
-
-
-def _apply_pragmas(conn: sqlite3.Connection) -> None:
-    """Apply the mandatory PRAGMAs to a connection.
-
-    Order matters: busy_timeout first so subsequent PRAGMAs that need a
-    write lock (journal_mode) wait instead of failing immediately.
-    """
-    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    conn.execute(f"PRAGMA busy_timeout = {int(DB_TIMEOUT * 1000)}")
     conn.execute("PRAGMA foreign_keys = ON")
     try:
         conn.execute("PRAGMA journal_mode = WAL")
     except sqlite3.OperationalError:
-        # Read-only connections cannot change journal_mode; ignore.
         pass
+    return conn

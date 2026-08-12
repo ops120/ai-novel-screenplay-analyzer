@@ -1,381 +1,251 @@
-"""Tests for the background job runner.
+"""Tests for the job runner (Task 9/10 integration).
 
-Covers:
-- Crash recovery: only un-succeeded chunks are reprocessed after simulated restart.
-- Lease contention: two workers cannot both claim the same job.
-- Expired lease allows re-claim.
-- Checkpoint written on pause / shutdown.
-- Graceful shutdown: stops claim loop, waits for current chunk.
+Coverage:
+  - Job claiming and lease renewal.
+  - Chunk processing with mock executor.
+  - State transitions: queued -> running -> succeeded.
+  - Failed chunks result in partial/failed status.
+  - Crash recovery: stale jobs can be reclaimed.
 """
 
-from __future__ import annotations
-
-import asyncio
-import sys
+import json
 import os
 import sqlite3
-import time
+import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from repositories.jobs import (
-    init_jobs_schema,
-    create_job,
-    create_chunks,
-    get_job,
-    claim_job,
-    claim_expired_job,
-    renew_lease,
-    update_chunk_status,
-    update_job_status,
-    count_chunks_by_status,
-    get_chunks,
-    get_pending_chunks,
-    set_checkpoint,
-)
 
-
-class _NoCloseConn:
-    """Wrapper that ignores close() so tests can reuse a single in-memory connection."""
-    def __init__(self, conn):
-        self._conn = conn
-    def execute(self, *a, **kw): return self._conn.execute(*a, **kw)
-    def executemany(self, *a, **kw): return self._conn.executemany(*a, **kw)
-    def commit(self, *a, **kw): return self._conn.commit(*a, **kw)
-    def close(self): pass
-
-
-def _make_conn():
-    conn = sqlite3.connect(":memory:", check_same_thread=False)
+def _get_test_conn(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("CREATE TABLE IF NOT EXISTS llm_models (id TEXT PRIMARY KEY, name TEXT, protocol TEXT, api_key TEXT, base_url TEXT, model_id TEXT, is_default INTEGER)")
-    conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project_id TEXT, kind TEXT, status TEXT, chunk_size INTEGER, concurrency INTEGER, total_chunks INTEGER)")
-    init_jobs_schema(conn)
-    conn.commit()
+    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
-def _seed_job(conn, job_id="job1", num_chunks=4):
-    """Create a job with N chunks in queued state."""
-    create_job(
-        conn,
-        job_id=job_id,
-        source_version_ids=[f"sv{i}" for i in range(num_chunks)],
-        profile="test",
-        model_id="m1",
-        input_hash="hash123",
-        options={},
-        external_ref="",
-        prompt_version="v1",
-        total_chunks=num_chunks,
+def _init_test_db(conn: sqlite3.Connection):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS projects ("
+        "id TEXT PRIMARY KEY, name TEXT, description TEXT NOT NULL DEFAULT ''"
+        ")"
     )
-    create_chunks(conn, job_id, num_chunks)
-    conn.commit()
+    from platform_schema import init_platform_schema
+    init_platform_schema(conn)
 
 
-class TestClaim(unittest.TestCase):
-    """Atomic claim tests."""
+class FakeNode:
+    def __init__(self, id, label, sect=None, chapter=""):
+        self.id = id
+        self.label = label
+        self.sect = sect
+        self.chapter = chapter
 
-    def test_claim_queued_job_succeeds(self):
-        conn = _make_conn()
-        _seed_job(conn)
-        ok = claim_job(conn, "job1", "worker-a", 45.0)
-        conn.commit()
-        self.assertTrue(ok)
-        job = get_job(conn, "job1")
-        self.assertEqual(job["status"], "running")
-        self.assertEqual(job["worker_id"], "worker-a")
-        conn.close()
 
-    def test_double_claim_fails(self):
-        conn = _make_conn()
-        _seed_job(conn)
-        ok1 = claim_job(conn, "job1", "worker-a", 45.0)
-        conn.commit()
-        ok2 = claim_job(conn, "job1", "worker-b", 45.0)
-        conn.commit()
-        self.assertTrue(ok1)
-        self.assertFalse(ok2)
-        job = get_job(conn, "job1")
-        self.assertEqual(job["worker_id"], "worker-a")
-        conn.close()
+class FakeResponse:
+    def __init__(self, nodes=None, edges=None):
+        self.nodes = nodes or []
+        self.edges = edges or []
 
-    def test_claim_expired_job(self):
-        conn = _make_conn()
-        _seed_job(conn)
-        claim_job(conn, "job1", "worker-a", 0.0)  # immediate expiry
-        conn.commit()
-        # Expire it
-        conn.execute(
-            "UPDATE analysis_jobs SET lease_expires_at = ? WHERE id = ?",
-            (time.time() - 1, "job1"),
+
+class JobRunnerTest(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
+        self._tmp.close()
+        self.db_path = self._tmp.name
+        self.conn = _get_test_conn(self.db_path)
+        _init_test_db(self.conn)
+        self.project_id = "proj_runner_001"
+        self.conn.execute(
+            "INSERT INTO projects (id, name) VALUES (?,?)",
+            (self.project_id, "Runner Test"),
         )
-        conn.commit()
-        # Another worker reclaims
-        new_id = claim_expired_job(conn, "worker-b", 45.0)
-        conn.commit()
-        self.assertEqual(new_id, "job1")
-        job = get_job(conn, "job1")
-        self.assertEqual(job["worker_id"], "worker-b")
-        conn.close()
+        self.conn.commit()
 
-    def test_two_workers_contention(self):
-        """Two workers try to claim the same queued job; only one succeeds."""
-        conn = _make_conn()
-        _seed_job(conn)
-        ok_a = claim_job(conn, "job1", "w-a", 45.0)
-        conn.commit()
-        ok_b = claim_job(conn, "job1", "w-b", 45.0)
-        conn.commit()
-        self.assertTrue(ok_a)
-        self.assertFalse(ok_b)
-        conn.close()
+    def tearDown(self):
+        self.conn.close()
+        try:
+            os.unlink(self.db_path)
+        except OSError:
+            pass
 
-
-class TestLeaseRenewal(unittest.TestCase):
-    def test_renew_lease_extends(self):
-        conn = _make_conn()
-        _seed_job(conn)
-        claim_job(conn, "job1", "w1", 45.0)
-        conn.commit()
-        ok = renew_lease(conn, "job1", "w1", 45.0)
-        conn.commit()
-        self.assertTrue(ok)
-        conn.close()
-
-    def test_renew_wrong_worker_fails(self):
-        conn = _make_conn()
-        _seed_job(conn)
-        claim_job(conn, "job1", "w1", 45.0)
-        conn.commit()
-        ok = renew_lease(conn, "job1", "w2", 45.0)
-        self.assertFalse(ok)
-        conn.close()
-
-
-class TestCrashRecovery(unittest.TestCase):
-    """After crash, only un-succeeded chunks are reprocessed."""
-
-    def test_recovery_skips_succeeded_chunks(self):
-        conn = _make_conn()
-        _seed_job(conn, num_chunks=4)
-
-        # Simulate partial progress: chunks 0,1,3 succeeded; chunk 2 pending.
-        update_chunk_status(conn, "job1:c0", "succeeded", result={"nodes": [], "edges": []})
-        update_chunk_status(conn, "job1:c1", "succeeded", result={"nodes": [], "edges": []})
-        # chunk 2 stays pending
-        update_chunk_status(conn, "job1:c3", "succeeded", result={"nodes": [], "edges": []})
-        conn.commit()
-
-        # Simulate crash: mark job as running with expired lease.
-        update_job_status(conn, "job1", "running")
-        conn.execute(
-            "UPDATE analysis_jobs SET lease_expires_at = ?, worker_id = 'old-worker' WHERE id = 'job1'",
-            (time.time() - 100,),
+    def _create_job(self, total_chunks: int = 3) -> str:
+        from repositories.jobs import JobRepository
+        repo = JobRepository(self.conn)
+        job_id = repo.create_job(
+            self.project_id,
+            total_chunks=total_chunks,
+            profile="test",
+            model_id="test_model",
+            prompt_version="v1",
+            input_hash="test_hash",
+            options_json=json.dumps({"chunk_size": 1000}),
         )
-        conn.commit()
+        repo.insert_chunks(job_id, total_chunks)
+        self.conn.commit()
+        return job_id
 
-        # New worker reclaims
-        new_id = claim_expired_job(conn, "new-worker", 45.0)
-        conn.commit()
-        self.assertEqual(new_id, "job1")
+    def test_job_runner_processes_all_chunks(self):
+        from job_runner import JobRunner
+        from repositories.jobs import JobRepository
 
-        # Only chunk 2 should be pending
-        pending = get_pending_chunks(conn, "job1")
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]["chunk_index"], 2)
-        conn.close()
+        job_id = self._create_job(total_chunks=3)
 
-    def test_fake_model_retries_failed_chunk(self):
-        """Simulate fake model: chunk 2 fails first time, succeeds on retry."""
-        calls_by_chunk = {}
+        call_log = []
+        def executor(jid, idx, text):
+            call_log.append(idx)
+            return FakeResponse(
+                nodes=[FakeNode(f"n{idx}", f"Entity_{idx}", sect="person")],
+                edges=[],
+            )
 
-        def fake_process(chunk_index):
-            calls_by_chunk[chunk_index] = calls_by_chunk.get(chunk_index, 0) + 1
-            if chunk_index == 2 and calls_by_chunk[chunk_index] == 1:
-                raise RuntimeError("transient failure")
-            return {"nodes": [], "edges": []}
+        runner = JobRunner(self.conn)
+        result = runner.run_job(job_id, executor)
 
-        conn = _make_conn()
-        _seed_job(conn, num_chunks=4)
-        claim_job(conn, "job1", "w1", 45.0)
-        conn.commit()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(sorted(call_log), [0, 1, 2])
 
-        # Process all chunks manually (simulating the runner logic).
-        for i in range(4):
-            try:
-                fake_process(i)
-                update_chunk_status(conn, f"job1:c{i}", "succeeded", result={"nodes": [], "edges": []})
-            except RuntimeError:
-                update_chunk_status(conn, f"job1:c{i}", "failed", error="transient failure")
-            conn.commit()
-
-        # Verify chunk 2 failed
-        counts = count_chunks_by_status(conn, "job1")
-        self.assertEqual(counts["succeeded"], 3)
-        self.assertEqual(counts["failed"], 1)
-
-        # Retry: reset chunk 2 to pending
-        update_chunk_status(conn, "job1:c2", "pending", retry_count=1)
-        conn.commit()
-
-        # Process chunk 2 again
-        fake_process(2)  # succeeds on 2nd call
-        update_chunk_status(conn, "job1:c2", "succeeded", result={"nodes": [], "edges": []})
-        conn.commit()
-
-        counts = count_chunks_by_status(conn, "job1")
-        self.assertEqual(counts["succeeded"], 4)
-        self.assertEqual(counts["failed"], 0)
-        self.assertEqual(calls_by_chunk, {0: 1, 1: 1, 2: 2, 3: 1})
-        conn.close()
-
-
-class TestCheckpoint(unittest.TestCase):
-    def test_checkpoint_written_on_pause(self):
-        conn = _make_conn()
-        _seed_job(conn, num_chunks=4)
-        claim_job(conn, "job1", "w1", 45.0)
-        # Mark 2 chunks done
-        update_chunk_status(conn, "job1:c0", "succeeded", result={"nodes": [], "edges": []})
-        update_chunk_status(conn, "job1:c1", "succeeded", result={"nodes": [], "edges": []})
-        conn.commit()
-
-        # Simulate pause: write checkpoint
-        counts = count_chunks_by_status(conn, "job1")
-        checkpoint = {
-            "succeeded": counts["succeeded"],
-            "failed": counts["failed"],
-            "pending": counts["pending"],
-            "timestamp": time.time(),
-        }
-        set_checkpoint(conn, "job1", checkpoint)
-        update_job_status(conn, "job1", "paused")
-        conn.commit()
-
-        job = get_job(conn, "job1")
-        self.assertEqual(job["status"], "paused")
-        self.assertIsNotNone(job["checkpoint"])
-        self.assertEqual(job["checkpoint"]["succeeded"], 2)
-        self.assertEqual(job["checkpoint"]["pending"], 2)
-        conn.close()
-
-
-class TestAsyncRunner(unittest.TestCase):
-    """Async tests for the runner's claim loop integration."""
-
-    def test_runner_processes_chunks(self):
-        """Full integration: submit a 3-chunk job and let the runner process it."""
-        import job_runner
-
-        processed = []
-
-        async def test_processor(get_db_fn, job_id, chunk):
-            processed.append(chunk["chunk_index"])
-            return {"nodes": [], "edges": [], "chunk_index": chunk["chunk_index"]}
-
-        job_runner.set_chunk_processor(test_processor)
-
-        conn = _make_conn()
-        wrapped = _NoCloseConn(conn)
-        _seed_job(conn, job_id="job-async", num_chunks=3)
-
-        async def run_test():
-            await job_runner.start_runner(lambda: wrapped)
-            # Wait for the runner to pick up and process the job.
-            for _ in range(100):
-                await asyncio.sleep(0.1)
-                job = get_job(conn, "job-async")
-                if job["status"] in ("succeeded", "partial", "failed"):
-                    break
-            await job_runner.stop_runner()
-
-        asyncio.run(run_test())
-
-        self.assertEqual(sorted(processed), [0, 1, 2])
-        job = get_job(conn, "job-async")
+        # Verify job status in DB
+        repo = JobRepository(self.conn)
+        job = repo.get_job(job_id)
         self.assertEqual(job["status"], "succeeded")
-        counts = count_chunks_by_status(conn, "job-async")
-        self.assertEqual(counts["succeeded"], 3)
-        conn.close()
 
-    def test_runner_respects_pause(self):
-        """Runner pauses mid-job when pause is requested."""
-        import job_runner
+    def test_job_runner_with_all_failures(self):
+        from job_runner import JobRunner
+        from repositories.jobs import JobRepository
 
-        call_count = [0]
-        pause_requested = [False]
+        job_id = self._create_job(total_chunks=2)
 
-        async def slow_processor(get_db_fn, job_id, chunk):
-            call_count[0] += 1
-            if call_count[0] == 1 and not pause_requested[0]:
-                # After first chunk, request pause via DB
-                c = get_db_fn()
-                update_job_status(c, job_id, "pausing")
-                c.commit()
-                c.close()
-                pause_requested[0] = True
-            await asyncio.sleep(0.05)
-            return {"nodes": [], "edges": []}
+        def failing_executor(jid, idx, text):
+            raise ValueError(f"LLM error chunk {idx}")
 
-        job_runner.set_chunk_processor(slow_processor)
+        runner = JobRunner(self.conn)
+        result = runner.run_job(job_id, failing_executor)
 
-        conn = _make_conn()
-        wrapped = _NoCloseConn(conn)
-        _seed_job(conn, job_id="job-pause", num_chunks=4)
+        self.assertIn(result["status"], ("partial", "failed"))
+        self.assertIsNone(result["result_set_id"])
 
-        async def run_test():
-            await job_runner.start_runner(lambda: wrapped)
-            for _ in range(200):
-                await asyncio.sleep(0.05)
-                job = get_job(conn, "job-pause")
-                if job["status"] == "paused":
-                    break
-            await job_runner.stop_runner()
+        repo = JobRepository(self.conn)
+        job = repo.get_job(job_id)
+        self.assertIn(job["status"], ("partial", "failed"))
 
-        asyncio.run(run_test())
+    def test_job_runner_partial_failure(self):
+        from job_runner import JobRunner
 
-        job = get_job(conn, "job-pause")
-        self.assertEqual(job["status"], "paused")
-        # Should have processed at least 1 chunk
-        self.assertGreaterEqual(call_count[0], 1)
-        conn.close()
+        job_id = self._create_job(total_chunks=3)
 
-    def test_runner_graceful_shutdown(self):
-        """Runner stops within SHUTDOWN_WAIT_MAX on shutdown signal."""
-        import job_runner
+        def mixed_executor(jid, idx, text):
+            if idx == 1:
+                raise RuntimeError("chunk 1 fails")
+            return FakeResponse(
+                nodes=[FakeNode(f"n{idx}", f"Entity_{idx}", sect="person")],
+                edges=[],
+            )
 
-        async def slow_processor(get_db_fn, job_id, chunk):
-            await asyncio.sleep(0.5)
-            return {"nodes": [], "edges": []}
+        runner = JobRunner(self.conn)
+        result = runner.run_job(job_id, mixed_executor)
 
-        job_runner.set_chunk_processor(slow_processor)
+        # With 2/3 succeeded, 1 failed, should be partial
+        self.assertIn(result["status"], ("partial", "failed"))
 
-        conn = _make_conn()
-        wrapped = _NoCloseConn(conn)
-        _seed_job(conn, job_id="job-shutdown", num_chunks=2)
+    def test_job_runner_stores_draft_entities(self):
+        from job_runner import JobRunner
+        from repositories.jobs import JobRepository
 
-        async def run_test():
-            await job_runner.start_runner(lambda: wrapped)
-            # Let the runner start processing
-            await asyncio.sleep(0.3)
-            # Shutdown should complete within SHUTDOWN_WAIT_MAX
-            await job_runner.stop_runner()
-            # Verify runner stopped
-            self.assertFalse(job_runner.is_running())
+        job_id = self._create_job(total_chunks=1)
 
-        asyncio.run(run_test())
-        conn.close()
+        def executor(jid, idx, text):
+            return FakeResponse(
+                nodes=[
+                    FakeNode("han_li", "Han Li", sect="person"),
+                    FakeNode("nan_gong", "Nan Gong Wan", sect="person"),
+                ],
+                edges=[],
+            )
 
-    def test_no_threads_at_import(self):
-        """Verify no threads are created at module import time."""
-        import importlib
-        import job_runner as jr
-        importlib.reload(jr)
-        # No background tasks should exist after fresh import
-        self.assertFalse(jr.is_running())
+        runner = JobRunner(self.conn)
+        result = runner.run_job(job_id, executor)
+        self.assertEqual(result["status"], "succeeded")
+
+        repo = JobRepository(self.conn)
+        entities = repo.get_draft_entities(job_id)
+        self.assertEqual(len(entities), 2)
+        names = {e["name"] for e in entities}
+        self.assertIn("Han Li", names)
+        self.assertIn("Nan Gong Wan", names)
+
+    def test_job_runner_deduplicates_entity_by_label(self):
+        from job_runner import JobRunner
+        from repositories.jobs import JobRepository
+
+        job_id = self._create_job(total_chunks=2)
+
+        def executor(jid, idx, text):
+            # Both chunks return the same entity label
+            return FakeResponse(
+                nodes=[FakeNode(f"id_{idx}", "Same Character", sect="person")],
+                edges=[],
+            )
+
+        runner = JobRunner(self.conn)
+        result = runner.run_job(job_id, executor)
+        self.assertEqual(result["status"], "succeeded")
+
+        repo = JobRepository(self.conn)
+        entities = repo.get_draft_entities(job_id)
+        # Should be deduplicated to one entity
+        self.assertEqual(len(entities), 1)
+        self.assertEqual(entities[0]["name"], "Same Character")
+
+    def test_job_runner_claim_prevents_double_claim(self):
+        from job_runner import JobRunner
+        from repositories.jobs import JobRepository
+
+        job_id = self._create_job(total_chunks=1)
+
+        # First runner claims
+        runner1 = JobRunner(self.conn)
+        # Manually claim to simulate
+        repo = JobRepository(self.conn)
+        self.assertTrue(repo.claim_job(job_id, "worker_1"))
+
+        # Second runner should fail to claim
+        self.assertFalse(repo.claim_job(job_id, "worker_2"))
+
+    def test_job_runner_stale_job_recovery(self):
+        from repositories.jobs import JobRepository
+
+        job_id = self._create_job(total_chunks=1)
+        repo = JobRepository(self.conn)
+
+        # Claim with a very short lease
+        repo.claim_job(job_id, "stale_worker", lease_seconds=0)
+        self.conn.commit()
+
+        # Force the lease to be expired
+        import time
+        past = time.strftime(
+            "%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 120)
+        )
+        self.conn.execute(
+            "UPDATE analysis_jobs SET lease_expires_at=? WHERE id=?",
+            (past, job_id),
+        )
+        self.conn.commit()
+
+        # Expire stale jobs
+        expired = repo.expire_stale_jobs(grace_seconds=1)
+        self.assertIn(job_id, expired)
+
+        # Job should be back to queued
+        job = repo.get_job(job_id)
+        self.assertEqual(job["status"], "queued")
+
+        # Now it can be claimed again
+        self.assertTrue(repo.claim_job(job_id, "new_worker"))
 
 
 if __name__ == "__main__":

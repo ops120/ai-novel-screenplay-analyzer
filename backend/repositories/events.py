@@ -1,75 +1,49 @@
-"""Repository for durable platform events.
-
-Provides insert / list / poll operations backed by an auto-increment
-cursor in SQLite.
-"""
+"""Event log repository — append-only event stream for platform audit trail."""
 
 import json
+import sqlite3
 import time
 
 
-def init_events_schema(conn):
-    """Create the platform_events table.  Called from init_db()."""
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS platform_events (
-            cursor      INTEGER PRIMARY KEY AUTOINCREMENT,
-            event_type  TEXT    NOT NULL,
-            project_id  TEXT    NOT NULL,
-            resource_type TEXT  NOT NULL DEFAULT '',
-            resource_id TEXT    NOT NULL DEFAULT '',
-            payload_json TEXT   NOT NULL DEFAULT '{}',
-            occurred_at TEXT    NOT NULL
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+
+
+class EventRepository:
+    """Append-only event log."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def publish_event(self, event_type: str, *,
+                      project_id: str | None = None,
+                      resource_type: str = "",
+                      resource_id: str = "",
+                      payload: dict | None = None) -> int:
+        """Write one event row. Returns the autoincrement cursor."""
+        cur = self.conn.execute(
+            "INSERT INTO event_log "
+            "(project_id, event_type, resource_type, resource_id, payload_json, occurred_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (project_id, event_type, resource_type, resource_id,
+             json.dumps(payload or {}, ensure_ascii=False), _now_iso()),
         )
-    """)
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_pe_proj_cursor "
-        "ON platform_events(project_id, cursor)"
-    )
+        return cur.lastrowid
 
-
-def insert_event(conn, event_type, project_id, resource_type, resource_id, payload):
-    """Insert one event. Returns the new cursor."""
-    now = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-    payload_str = json.dumps(payload, ensure_ascii=False) if payload else "{}"
-    cur = conn.execute(
-        "INSERT INTO platform_events "
-        "(event_type, project_id, resource_type, resource_id, payload_json, occurred_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (event_type, project_id, resource_type, resource_id, payload_str, now),
-    )
-    return cur.lastrowid
-
-
-def list_events(conn, project_id=None, after_cursor=None, limit=100):
-    """Return (items, next_cursor, has_more) with cursor pagination."""
-    limit = max(1, min(int(limit or 100), 1000))
-    query = "SELECT * FROM platform_events WHERE 1=1"
-    params: list = []
-    if project_id:
-        query += " AND project_id = ?"
-        params.append(project_id)
-    if after_cursor is not None:
-        query += " AND cursor > ?"
-        params.append(int(after_cursor))
-    query += " ORDER BY cursor ASC LIMIT ?"
-    params.append(limit + 1)  # fetch one extra to detect has_more
-
-    rows = conn.execute(query, params).fetchall()
-    has_more = len(rows) > limit
-    items = [dict(r) for r in rows[:limit]]
-    next_cursor = items[-1]["cursor"] if (items and has_more) else None
-    return items, next_cursor, has_more
-
-
-def poll_events(conn, after_cursor, project_id=None):
-    """Return events with cursor > after_cursor (newest only).
-
-    Used by the SSE poller background thread.
-    """
-    query = "SELECT * FROM platform_events WHERE cursor > ?"
-    params: list = [int(after_cursor)]
-    if project_id:
-        query += " AND project_id = ?"
-        params.append(project_id)
-    query += " ORDER BY cursor ASC"
-    return [dict(r) for r in conn.execute(query, params).fetchall()]
+    def get_events(self, project_id: str | None = None, *,
+                   after_cursor: int = 0, limit: int = 100) -> list[dict]:
+        """Read events, optionally filtered by project and after a cursor."""
+        if project_id:
+            rows = self.conn.execute(
+                "SELECT * FROM event_log "
+                "WHERE project_id=? AND cursor>? "
+                "ORDER BY cursor ASC LIMIT ?",
+                (project_id, after_cursor, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM event_log WHERE cursor>? "
+                "ORDER BY cursor ASC LIMIT ?",
+                (after_cursor, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
