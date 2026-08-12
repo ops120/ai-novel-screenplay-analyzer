@@ -1,11 +1,8 @@
-"""API v1 router -- aggregates transfers and maintenance sub-routers."""
+"""v1 API router aggregation."""
 
 from fastapi import APIRouter
 
-from api_v1.transfers import router as transfers_router
-from api_v1.maintenance import router as maintenance_router
+from api_v1.jobs import router as jobs_router
 
-router = APIRouter(prefix="/api")
-
-router.include_router(transfers_router)
-router.include_router(maintenance_router)
+router = APIRouter()
+router.include_router(jobs_router, tags=["jobs"])
