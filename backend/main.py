@@ -321,6 +321,10 @@ def init_db():
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
 
+        # v30: platform schema (jobs, drafts, result sets, events).
+        from platform_schema import init_platform_schema
+        init_platform_schema(conn)
+
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
             id TEXT PRIMARY KEY,
