@@ -275,6 +275,23 @@ def update_task_status(task_id, status, started_at=None, finished_at=None, error
             params,
         )
         conn.commit()
+
+        # Task 13: emit job.state_changed event (index-only, no secrets).
+        try:
+            from services.job_service import emit_job_state_change
+            row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row:
+                emit_job_state_change(
+                    conn, task_id,
+                    project_id=row["project_id"],
+                    kind=row["kind"],
+                    status=status,
+                    completed=row["completed"],
+                    total_chunks=row["total_chunks"],
+                )
+                conn.commit()
+        except Exception:
+            pass  # event emission must not break the main flow
     finally:
         conn.close()
 

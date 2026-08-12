@@ -64,8 +64,12 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
+from repositories import events as event_repo
+from api_v1.router import router as api_v1_router
+from services.result_service import emit_result_published
 
 app = FastAPI()
+app.include_router(api_v1_router)
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -320,6 +324,9 @@ def init_db():
 
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
+
+        # Task 13: durable platform events.
+        event_repo.init_events_schema(conn)
 
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
@@ -1757,6 +1764,17 @@ async def analyze(pid: str, req: AnalyzeRequest):
                 )
 
         conn.commit()
+
+        # Task 13: emit result_set.published event (index-only, no body/evidence).
+        try:
+            emit_result_published(
+                conn, pid, task_id=None,
+                node_count=len(data.nodes), edge_count=len(data.edges),
+            )
+            conn.commit()
+        except Exception:
+            pass  # event emission must not break the main flow
+
         return {"status": "success", "nodes": len(data.nodes), "edges": len(data.edges)}
     except HTTPException:
         raise
