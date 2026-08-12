@@ -6,6 +6,7 @@ by FastAPI / Starlette / TestClient is torn down when the request returns;
 long-running tasks scheduled there get cancelled).
 
 Public surface (called from main.py):
+  - configure(...)                      # inject dependencies at startup
   - init_tasks_schema(conn)             # CREATE TABLE tasks
   - mark_stale_tasks_interrupted()      # boot hook
   - cancel_tasks_for_project(pid)       # delete-project hook
@@ -20,8 +21,7 @@ Concurrency contract:
   Three consecutive 429/503 -> degraded=True, effective=1 (permanent for that
   task). Recovery only on a fresh task.
 
-This module never imports main at import time; it imports main lazily inside
-functions so unit tests can monkeypatch main._analyze_with_llm.
+Dependencies are injected via configure() at startup (not via "import main").
 """
 
 import asyncio
@@ -30,7 +30,48 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
+
+import analysis_core
+
+
+# ==================== Injected dependencies ====================
+# Set by main.py at startup via configure().  Tests can override individual
+# entries for isolation.
+
+_get_db: Optional[Callable] = None
+_analyze_with_llm: Optional[Callable] = None   # async fn(AnalyzeRequest) -> AnalyzeResponse
+_lookup_llm_model: Optional[Callable] = None    # fn(model_id) -> dict
+_project_text_or_404: Optional[Callable] = None # fn(pid) -> str
+_llm_request_timeout: float = 120.0
+
+
+def configure(
+    get_db: Callable,
+    analyze_with_llm: Callable,
+    lookup_llm_model: Callable,
+    project_text_or_404: Callable,
+    llm_request_timeout: float = 120.0,
+):
+    """Inject dependencies.  Called once by main.py at startup."""
+    global _get_db, _analyze_with_llm, _lookup_llm_model
+    global _project_text_or_404, _llm_request_timeout
+    _get_db = get_db
+    _analyze_with_llm = analyze_with_llm
+    _lookup_llm_model = lookup_llm_model
+    _project_text_or_404 = project_text_or_404
+    _llm_request_timeout = llm_request_timeout
+
+
+@dataclass
+class _ChunkRequest:
+    """Lightweight request object matching the interface expected by _analyze_with_llm."""
+    model_id: str
+    system_prompt: str
+    text: str
+    chunk_index: int = 0
+    chunk_size: int = 0
+    chunk_chapter: str = ""
 
 
 # -------- Constants --------
@@ -201,8 +242,7 @@ def init_tasks_schema(conn):
 
 def mark_stale_tasks_interrupted():
     """Backend boot: queued/running/paused -> interrupted."""
-    import main
-    conn = main.get_db()
+    conn = _get_db()
     try:
         conn.execute(
             "UPDATE tasks SET status='interrupted', updated_at=? "
@@ -217,8 +257,7 @@ def mark_stale_tasks_interrupted():
 # -------- DB helpers --------
 
 def fetch_task_row(task_id):
-    import main
-    conn = main.get_db()
+    conn = _get_db()
     try:
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         return dict(row) if row else None
@@ -229,8 +268,7 @@ def fetch_task_row(task_id):
 def update_task_progress(task_id, completed, success_count, failed_count,
                          failed_indexes, rate_limit_count=None, degraded=None,
                          last_completed=None):
-    import main
-    conn = main.get_db()
+    conn = _get_db()
     try:
         sets = ["completed=?", "success_count=?", "failed_count=?",
                 "failed_indexes=?", "last_completed=?", "updated_at=?"]
@@ -255,8 +293,7 @@ def update_task_progress(task_id, completed, success_count, failed_count,
 
 
 def update_task_status(task_id, status, started_at=None, finished_at=None, error=None):
-    import main
-    conn = main.get_db()
+    conn = _get_db()
     try:
         sets = ["status=?", "updated_at=?"]
         params = [status, now_iso()]
@@ -281,8 +318,7 @@ def update_task_status(task_id, status, started_at=None, finished_at=None, error
 
 def list_tasks_for_project(pid):
     """List all tasks for a project."""
-    import main
-    conn = main.get_db()
+    conn = _get_db()
     try:
         rows = conn.execute(
             "SELECT * FROM tasks WHERE project_id=? ORDER BY created_at DESC",
@@ -308,12 +344,8 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
     cancel us. Uses a single deque (no asyncio.Queue) guarded by a lock to
     avoid consumer races when concurrency is high.
     """
-    import main
-    AnalyzeRequest = main.AnalyzeRequest
-    _analyze_with_llm = main._analyze_with_llm
-    _get_chapter_for_chunk = main._get_chapter_for_chunk
     if llm_request_timeout is None:
-        llm_request_timeout = main.LLM_REQUEST_TIMEOUT
+        llm_request_timeout = _llm_request_timeout
 
     runner = RUNNERS.get(task_id)
     if not runner:
@@ -390,10 +422,8 @@ async def run_task(task_id, pid, kind, chunk_size, concurrency,
                     should_count = [True]  # mutable: 透传到 finally
                     try:
                         chunk_text = project_text[idx * chunk_size : (idx + 1) * chunk_size]
-                        chapter = _get_chapter_for_chunk(idx, chunk_size, ranges) or ""
+                        chapter = analysis_core.get_chapter_for_chunk(idx, chunk_size, ranges) or ""
                         result = await _process_chunk(
-                            AnalyzeRequest,
-                            _analyze_with_llm,
                             idx, chunk_size, chunk_text, chapter,
                             llm_model_id, system_prompt,
                             llm_request_timeout,
@@ -522,8 +552,7 @@ def _finalize(task_id, runner, failed_count):
         if retry_targets:
             # 重置 DB 失败态、保留累计进度
             try:
-                import main as _main
-                conn = _main.get_db()
+                conn = _get_db()
                 try:
                     conn.execute(
                         "UPDATE tasks SET failed_indexes='[]', failed_count=0, error='', updated_at=? WHERE id=?",
@@ -537,8 +566,8 @@ def _finalize(task_id, runner, failed_count):
                 runner.auto_restart_count += 1
                 update_task_status(task_id, "running")
                 # 重读 project_text / ranges
-                project_text = _main._project_text_or_404(row["project_id"])
-                ranges = _main._detect_chapter_ranges(project_text)
+                project_text = _project_text_or_404(row["project_id"])
+                ranges = analysis_core.detect_chapter_ranges(project_text)
                 print(f"info: task {task_id} auto-restart {runner.auto_restart_count}/{MAX_TASK_AUTO_RESTARTS}, retrying {len(retry_targets)} failed chunks", flush=True)
                 # 复用同一 RunnerState，新提交 run_task（仅跑失败切片）
                 submit_run_task(
@@ -567,15 +596,14 @@ def _finalize(task_id, runner, failed_count):
     RUNNERS.pop(task_id, None)
 
 
-async def _process_chunk(AnalyzeRequestCls, _analyze_with_llm,
-                         idx, chunk_size, chunk_text, chapter,
+async def _process_chunk(idx, chunk_size, chunk_text, chapter,
                          llm_model_id, system_prompt, llm_request_timeout):
     """Slice text, call _analyze_with_llm. Return {ok, response, status_code}."""
     if not chunk_text:
         return {"ok": True, "response": None, "status_code": 200}
-    prefix = f"[current chapter:{chapter}]" if chapter else "[current chapter:unknown]"
-    sliced = f"{prefix}\n{chunk_text}"
-    req = AnalyzeRequestCls(
+    sliced, chapter = analysis_core.build_chunk_prompt(chunk_text, chapter)
+    # Build a simple request object matching the interface expected by _analyze_with_llm
+    req = _ChunkRequest(
         model_id=llm_model_id,
         system_prompt=system_prompt,
         text=sliced,
@@ -617,7 +645,6 @@ async def _process_chunk(AnalyzeRequestCls, _analyze_with_llm,
 
 def _persist_result_helper():
     """Closure that writes nodes/edges into the DB."""
-    import main
 
     def _persist(pid, data, fallback_chapter):
         if data is None:
@@ -626,7 +653,7 @@ def _persist_result_helper():
         edges = getattr(data, "edges", None) or []
         if not nodes and not edges:
             return
-        conn = main.get_db()
+        conn = _get_db()
         try:
             node_id_map = {}
             label_of = {}
@@ -697,7 +724,7 @@ def _persist_result_helper():
                         params,
                     )
                 else:
-                    src, tgt = main._canonical_direction(source, target, label_of)
+                    src, tgt = analysis_core.canonical_direction(source, target, label_of)
                     eid = f"edge_{secrets.token_hex(8)}"
                     conn.execute(
                         "INSERT INTO edges (id, source, target, label, project_id, chapter, occurrence) VALUES (?,?,?,?,?,?,?)",
@@ -742,7 +769,6 @@ def retry_failed_chunks(task_id):
     failed chunks via submit_run_task(retry_indexes=...).
     Returns the sorted retry target chunk indexes.
     """
-    import main
     row = fetch_task_row(task_id)
     if not row:
         raise KeyError(task_id)
@@ -770,7 +796,7 @@ def retry_failed_chunks(task_id):
             _set_event_threadsafe(runner.loop, runner.pause_event)
             update_task_status(task_id, "running")
         runner.extra_pending.extend(retry_targets)
-        conn = main.get_db()
+        conn = _get_db()
         try:
             conn.execute(
                 "UPDATE tasks SET failed_indexes='[]', failed_count=0, error='', updated_at=? WHERE id=?",
@@ -782,10 +808,10 @@ def retry_failed_chunks(task_id):
         return retry_targets
 
     # failed/interrupted (RUNNERS absent): re-submit a fresh worker pool.
-    project_text = main._project_text_or_404(row["project_id"])
-    ranges = main._detect_chapter_ranges(project_text)
+    project_text = _project_text_or_404(row["project_id"])
+    ranges = analysis_core.detect_chapter_ranges(project_text)
 
-    conn = main.get_db()
+    conn = _get_db()
     try:
         conn.execute(
             "UPDATE tasks SET failed_indexes='[]', failed_count=0, status='running', "
@@ -884,8 +910,7 @@ def set_task_concurrency(task_id, new_concurrency):
             return False
         runner.concurrency = n
         runner.effective_concurrency = n
-    import main
-    conn = main.get_db()
+    conn = _get_db()
     try:
         conn.execute(
             "UPDATE tasks SET concurrency=?, updated_at=? WHERE id=?",
@@ -907,8 +932,7 @@ def cancel_tasks_for_project(pid):
         _set_event_threadsafe(runner.loop, runner.cancel_event)
         RUNNERS.pop(tid, None)
         count += 1
-    import main
-    conn = main.get_db()
+    conn = _get_db()
     try:
         cur = conn.execute(
             "UPDATE tasks SET status='cancelled', finished_at=?, updated_at=? "
