@@ -221,6 +221,31 @@ npm test
 npm run check:api-endpoints
 ```
 
+### 平台验证与发布闸门
+
+运行完整的平台闭环验证和发布检查：
+
+```bash
+# 导出 OpenAPI v1 快照
+python scripts/export_openapi.py --output contracts/openapi-v1.json
+
+# 运行平台闭环验证（schema 迁移、对账、导入导出、别名、任务等）
+python scripts/verify_platform.py
+
+# 运行 OpenAPI 破坏性变更检测
+python -m pytest backend/test_openapi_snapshot.py -q
+
+# 运行性能门测试
+python -m pytest backend/test_platform_performance.py -q
+
+# 完整发布闸门（所有必须通过）
+python -m pytest backend -q
+npm test --workspace frontend
+npm run build --workspace frontend
+python scripts/verify_platform.py
+git diff --check
+```
+
 ## 数据与安全
 
 - 默认数据库：仓库根目录 `storymap.db`。
@@ -244,17 +269,24 @@ npm run check:api-endpoints
 ```text
 .
 ├── backend/
-│   ├── main.py                 # FastAPI 后端与 SQLite 数据层
-│   ├── task_engine.py          # 后端任务引擎（后台执行、暂停/恢复、降级限流）
-│   ├── progress_repository.py  # 旧断点存储（兼容）
-│   └── *_test.py               # 后端测试
+│   ├── main.py                         # FastAPI 后端与 SQLite 数据层
+│   ├── task_engine.py                  # 后端任务引擎（后台执行、暂停/恢复、降级限流）
+│   ├── progress_repository.py          # 旧断点存储（兼容）
+│   ├── test_openapi_snapshot.py        # OpenAPI 破坏性变更检测
+│   ├── test_platform_performance.py    # 性能门测试
+│   └── test_*.py                       # 后端单元测试
+├── contracts/
+│   └── openapi-v1.json                 # OpenAPI v1 契约快照
+├── scripts/
+│   ├── export_openapi.py               # 导出 OpenAPI 快照
+│   └── verify_platform.py             # 平台闭环验证脚本
 ├── frontend/
-│   ├── src/                    # React 页面、状态与分析流程
-│   ├── vite.config.js          # Vite 端口与 API 代理
+│   ├── src/                            # React 页面、状态与分析流程
+│   ├── vite.config.js                  # Vite 端口与 API 代理
 │   └── package.json
-├── start.cmd                   # Windows 一键启动
-├── start_backend.cmd           # 仅启动后端
-├── start_frontend.cmd          # 仅启动前端
+├── start.cmd                           # Windows 一键启动
+├── start_backend.cmd                   # 仅启动后端
+├── start_frontend.cmd                  # 仅启动前端
 ├── requirements.txt
 └── package.json
 ```
