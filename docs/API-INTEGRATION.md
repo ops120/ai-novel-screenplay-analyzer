@@ -80,11 +80,11 @@ VID=$(curl -s -X POST "http://localhost:28000/api/v1/sources/$SID/versions" \
   -H 'Content-Type: application/json' \
   -d '{"text": "张三拜李四为师..."}' | jq -r '.id')
 
-# 提交分析任务
-JID=$(curl -s -X POST "http://localhost:28000/api/v1/projects/$PID/analysis-jobs" \
+# 提交分析任务（project_id 是 query 参数）
+JID=$(curl -s -X POST "http://localhost:28000/api/v1/analysis-jobs?project_id=$PID" \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{}' | jq -r '.id')
+  -d '{"source_version_ids": []}' | jq -r '.id')
 
 # 轮询任务状态
 while true; do
@@ -262,9 +262,9 @@ curl http://localhost:28000/api/v1/capabilities
 
 > **注意**: `capabilities` 只声明已通过测试的功能，不声明路线图。
 
-#### `GET /openapi.json`
+#### `GET /api/v1/openapi.json`
 
-获取 OpenAPI 3.0 规范。可用于自动生成客户端 SDK。
+获取 OpenAPI 3.0 规范。可用于自动生成客户端 SDK（该端点为完整 URL，不在 v1 router 内）。
 
 ```bash
 curl http://localhost:28000/api/v1/openapi.json > openapi.json
@@ -477,7 +477,7 @@ curl http://localhost:28000/api/v1/openapi.json > openapi.json
 
 ### 分析任务
 
-#### `POST /projects/{project_id}/analysis-jobs`
+#### `POST /analysis-jobs?project_id={project_id}`
 
 提交分析任务。
 
@@ -522,7 +522,7 @@ queued → running → succeeded
 running → pausing → paused → queued
 ```
 
-#### `GET /projects/{project_id}/analysis-jobs`
+#### `GET /analysis-jobs`
 
 列出项目的任务。
 
@@ -546,19 +546,19 @@ running → pausing → paused → queued
 
 获取任务结果（任务成功后可用）。
 
-#### `POST /analysis-jobs/{job_id}:pause`
+#### `POST /analysis-jobs/{job_id}/pause`
 
 暂停任务。
 
-#### `POST /analysis-jobs/{job_id}:resume`
+#### `POST /analysis-jobs/{job_id}/resume`
 
 恢复任务。
 
-#### `POST /analysis-jobs/{job_id}:cancel`
+#### `POST /analysis-jobs/{job_id}/cancel`
 
 取消任务。
 
-#### `POST /analysis-jobs/{job_id}:retry`
+#### `POST /analysis-jobs/{job_id}/retry`
 
 重试失败任务（复用同一任务行，只重跑失败切片）。
 
@@ -566,7 +566,7 @@ running → pausing → paused → queued
 
 ### 结果集
 
-#### `GET /projects/{project_id}/result-sets`
+#### `GET /result-sets?project_id={project_id}`
 
 列出项目的所有结果集。
 
@@ -742,11 +742,11 @@ es.addEventListener('result_set.published', (e) => {
 
 追加上传块（使用 `Upload-Offset` Header）。
 
-#### `POST /uploads/{upload_id}:complete`
+#### `POST /uploads/{upload_id}/complete`
 
 完成上传（校验字节数和 SHA-256）。
 
-#### `POST /projects/{project_id}/export-jobs`
+#### `POST /export-jobs`
 
 导出项目数据。
 
@@ -766,7 +766,7 @@ es.addEventListener('result_set.published', (e) => {
 
 恢复备份（仅 admin，执行前停止所有任务）。
 
-#### `POST /projects/{project_id}/maintenance-jobs`
+#### `POST /maintenance-jobs`
 
 创建维护作业（purge 等）。
 
