@@ -64,6 +64,7 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
 import progress_repository
 import task_engine
+import platform_service
 
 app = FastAPI()
 
@@ -320,6 +321,9 @@ def init_db():
 
         # v27: backend task engine - tasks table (schema owned by task_engine).
         task_engine.init_tasks_schema(conn)
+
+        # Task 12: platform tables (analysis_jobs, source_versions, result_sets, etc.)
+        platform_service.init_platform_schema(conn)
 
         # v29: 异名同人合并——别名映射表（label 级，不改原始 nodes/edges）。
         conn.execute('''CREATE TABLE IF NOT EXISTS node_aliases (
@@ -1023,6 +1027,16 @@ def rename_proj(pid: str, p: ProjectIn):
 def get_data(pid: str):
     conn = get_db()
     try:
+        # Task 12: check for platform result set first
+        rs_id = platform_service.get_current_result_set_id(conn, pid)
+        if rs_id:
+            data = platform_service.result_set_to_nodes_edges(conn, rs_id)
+            alias_rows = [dict(r) for r in conn.execute(
+                "SELECT id, alias_label, main_label FROM node_aliases WHERE project_id=?", (pid,)).fetchall()]
+            nodes, edges = _apply_aliases(data["nodes"], data["edges"], alias_rows)
+            return {"nodes": nodes, "edges": edges, "aliases": alias_rows}
+
+        # Fallback to old tables
         nodes = [dict(r) for r in conn.execute("SELECT * FROM nodes WHERE project_id=?", (pid,)).fetchall()]
         edges = [dict(r) for r in conn.execute("SELECT * FROM edges WHERE project_id=?", (pid,)).fetchall()]
         alias_rows = [dict(r) for r in conn.execute(
@@ -1079,6 +1093,10 @@ def put_project_text(pid: str, body: ProjectTextIn):
                 chars=excluded.chars,
                 updated_at=excluded.updated_at
         ''', (pid, body.text, body.encoding or "utf-8", chars, int(time.time() * 1000)))
+
+        # Task 12: also create source_version record for platform state
+        platform_service.append_source_version(conn, pid, body.text, body.encoding or "utf-8")
+
         conn.commit()
     finally:
         conn.close()
@@ -2426,13 +2444,18 @@ async def create_task_endpoint(pid: str, body: TaskCreateIn):
             "AND status IN ('queued','running','paused') LIMIT 1",
             (pid,),
         ).fetchone()
+        if not existing:
+            # Task 12: also check for active v1 analysis job
+            try:
+                platform_service.check_no_conflicting_execution(conn, pid, source="legacy")
+            except ValueError:
+                existing = True  # signal conflict below
     finally:
         conn.close()
     if existing:
         raise HTTPException(status_code=409, detail={
             "status": "error", "error": "task_already_active",
-            "taskId": existing["id"],
-            "message": f"project {pid!r} already has an active task",
+            "message": f"project {pid!r} already has an active task or job",
         })
 
     # Load project text (404 if missing).
@@ -2543,6 +2566,13 @@ async def create_task_endpoint(pid: str, body: TaskCreateIn):
                 now, now,
             ),
         )
+
+        # Task 12: dual-write to analysis_jobs for platform state
+        platform_service.create_analysis_job(
+            conn, pid, total_chunks=total_for_task,
+            model_id=body.llm_model_id,
+        )
+
         conn.commit()
     finally:
         conn.close()
