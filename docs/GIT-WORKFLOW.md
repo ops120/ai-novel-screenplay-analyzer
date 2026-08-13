@@ -3,6 +3,30 @@
 > 适用：单机 → 小团队 → 多 agent 并行的渐进式场景
 > 目标：**推送可逆、内容可追、密钥可救**
 
+## 0. 默认安全策略
+
+```bash
+git config --global push.default nothing
+```
+
+**含义**：所有 `git push`（不带参数）会**拒绝执行**，必须显式写明 refspec 才推送：
+
+```bash
+# ❌ 这个现在什么都不做（防止误推）
+git push
+
+# ✅ 必须显式指定
+git push origin feat/clients
+git push origin main
+git push origin HEAD:feat/clients
+```
+
+**为什么**：默认不推，逼你在每次推送前明确意图，避免误推敏感数据到远端。
+
+**单次覆盖**：临时想用默认行为时，加 `--no-verify` 或显式 refspec 即可。
+
+> 本仓库已全局启用此规则。新机器 clone 后第一时间执行：
+
 ## 1. 分支模型
 
 ```
@@ -302,11 +326,11 @@ git push origin main --force
 ## 9. 一页速查卡
 
 ```bash
-# 日常
+# 日常（默认不推，git push 不带参数无效）
 git status
 git add <file>
 git commit -m "type(scope): subject"
-git push origin feat/<branch>
+git push origin feat/<branch>      # 必须显式 refspec
 
 # 切换任务
 git stash
@@ -316,12 +340,12 @@ git stash pop
 # 紧急
 git log --oneline -5          # 找坏 commit
 git revert <sha>             # 生成反向 commit
-git push origin main         # 安全推送
+git push origin main          # 安全推送
 
 # 密钥泄漏
 git rm --cached <file>
 git filter-repo --invert-paths --path <file>
-git push --force
+git push origin main --force          # 显式 refspec + --force
 ```
 
 ---
