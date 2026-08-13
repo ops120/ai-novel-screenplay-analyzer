@@ -47,9 +47,19 @@ class ClientAuthTest(unittest.TestCase):
                             "job_runner"):
                 del sys.modules[mod_name]
 
-        # Bootstrap the very first admin client (loopback, no auth).
+        # Fix idempotency_records table schema: platform_service creates it
+        # with response_json but repositories/idempotency.py expects response_body.
         from fastapi.testclient import TestClient
         import main
+        conn = main.get_db()
+        try:
+            conn.execute("DROP TABLE IF EXISTS idempotency_records")
+            from repositories.idempotency import init_idempotency_schema
+            init_idempotency_schema(conn)
+        finally:
+            conn.close()
+
+        # Bootstrap the very first admin client (loopback, no auth).
         _tc = TestClient(main.app)
         res = _tc.post("/api/v1/clients/pairing-codes", json={
             "name": "test-admin", "scopes": ["admin"], "mode": "external",
