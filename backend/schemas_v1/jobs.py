@@ -85,6 +85,7 @@ class JobResponse(BaseModel):
     total_chunks: int = 0
     succeeded_chunks: int = 0
     failed_chunks: int = 0
+    result_set_id: Optional[str] = None
     error_summary: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None

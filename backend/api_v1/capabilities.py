@@ -21,9 +21,9 @@ def get_capabilities(request: Request):
     body = {
         "api_version": "v1",
         "features": {
-            "result_sets": False,
+            "result_sets": True,
             "batch_operations": False,
-            "streaming": False,
+            "streaming": True,
             "webhooks": False,
         },
     }

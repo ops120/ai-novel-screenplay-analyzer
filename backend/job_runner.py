@@ -8,7 +8,7 @@ import asyncio
 import json
 import time
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
 
 LEASE_SECONDS = 45
@@ -126,3 +126,69 @@ class JobRunner:
                                error_message="Publish failed (quality gate or error)")
             self.conn.commit()
             return {"status": "failed", "result_set_id": None, "version_no": None}
+
+
+# ---------------------------------------------------------------------------
+# Worker loop (v1 job consumer)
+#
+# Started by main.py lifespan. Polls the analysis_jobs queue, claims one
+# queued job at a time, runs it with the injected executor, then moves on.
+# The executor is injected so job_runner never imports main (Task 8 rule).
+# ---------------------------------------------------------------------------
+
+def run_worker_once(conn, executor: Callable, worker_id: str = "v1_worker") -> Optional[str]:
+    """Claim and run one queued job. Returns the job id, or None if queue empty."""
+    row = conn.execute(
+        "SELECT id FROM analysis_jobs WHERE status='queued' "
+        "ORDER BY created_at ASC, id ASC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    job_id = row["id"]
+    runner = JobRunner(conn)
+    try:
+        runner.run_job(job_id, executor)
+    except Exception as e:
+        print(f"warn: worker run_job({job_id}) failed: {e}", flush=True)
+        try:
+            release_job(conn, job_id, "failed", error_message=str(e)[:300])
+        except Exception:
+            pass
+    return job_id
+
+
+def start_worker(executor: Callable, get_conn: Callable,
+                 poll_interval: float = 2.0,
+                 stop_event: Optional[threading.Event] = None):
+    """Start the v1 job-consumer loop in a daemon thread.
+
+    Args:
+        executor: sync callable(job_id, chunk_index, chunk_text) -> response
+                  with .nodes/.edges (injected by main.py).
+        get_conn: callable returning a configured sqlite connection.
+        poll_interval: seconds between queue polls.
+        stop_event: optional external stop event (shutdown uses it).
+
+    Returns (thread, stop_event).
+    """
+    stop = stop_event or threading.Event()
+
+    def _loop():
+        while not stop.is_set():
+            conn = None
+            try:
+                conn = get_conn()
+                run_worker_once(conn, executor)
+            except Exception as e:
+                print(f"warn: v1 worker loop error: {e}", flush=True)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            stop.wait(poll_interval)
+
+    t = threading.Thread(target=_loop, name="v1-job-worker", daemon=True)
+    t.start()
+    return t, stop

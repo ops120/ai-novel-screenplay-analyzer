@@ -59,6 +59,20 @@ from openai import OpenAI
 from typing import Optional, List, Any
 import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 
+# GBK 控制台兼容：启动日志含 emoji（✅⚠️），Windows cmd 默认 GBK 会抛 UnicodeEncodeError
+# 导致底座无法启动。强制 stdout/stderr UTF-8，并用 errors='replace' 兜底任何编码问题。
+import sys as _sys
+if _sys.stdout is not None:
+    try:
+        _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if _sys.stderr is not None:
+    try:
+        _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # v25-fix：大文本进度断点改用本地持久化（替换浏览器 localStorage 5MB 配额）。
 # 需要写入原始文本（999 测试约 15MB，未来长卷可达 30MB+），所以 PUT /api/task-progress/{id}
 # 走专用 64MB 通道，其它端点保持原 10MB 全局防护。
@@ -394,6 +408,90 @@ try:
     task_engine.mark_stale_tasks_interrupted()
 except Exception as _e:
     print(f"warn: v27 mark_stale_tasks_interrupted failed: {_e}", flush=True)
+
+
+# ==================== v1 job worker (platform) ====================
+# Fixes the对接阻塞: analysis_jobs were never consumed because no worker
+# thread was started. The executor is built here (main owns _call_llm and
+# _parse_analyze_payload) and injected into job_runner so job_runner never
+# imports main (Task 8 rule).
+
+def _build_v1_executor():
+    """Build a sync executor for the v1 job worker.
+
+    executor(job_id, chunk_index, chunk_text) reads the chunk's source
+    version text from the DB, calls the configured LLM, and returns an
+    AnalyzeResponse (with .nodes/.edges) for merge/publish.
+    """
+    def executor(job_id: str, chunk_index: int, chunk_text: str):
+        conn = get_db()
+        try:
+            job = conn.execute(
+                "SELECT * FROM analysis_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if job is None:
+                raise RuntimeError(f"job {job_id} not found")
+            sv_rows = conn.execute(
+                "SELECT source_version_id FROM analysis_job_sources "
+                "WHERE job_id=? ORDER BY source_version_id", (job_id,)
+            ).fetchall()
+            if not sv_rows:
+                raise RuntimeError(f"job {job_id} has no source versions")
+            if chunk_index >= len(sv_rows):
+                raise RuntimeError(
+                    f"chunk {chunk_index} out of range (sources: {len(sv_rows)})"
+                )
+            sv = conn.execute(
+                "SELECT text FROM source_versions WHERE id=?",
+                (sv_rows[chunk_index]["source_version_id"],),
+            ).fetchone()
+            if sv is None:
+                raise RuntimeError(f"source version {sv_rows[chunk_index]['source_version_id']} not found")
+            text = sv["text"]
+            model_id = job["model_id"] or ""
+            if not model_id:
+                raise RuntimeError("job has no model_id (MODEL_NOT_CONFIGURED)")
+            system_prompt = (
+                "你是一位资深小说剧情分析师。请从给定的文本片段中提取人物、势力"
+                "及其关系。只输出 JSON，不要输出任何其他内容。"
+            )
+            from analysis_core import build_chunk_prompt
+            sliced, _chapter = build_chunk_prompt(text, "")
+            raw = _call_llm(model_id, system_prompt, sliced)
+            return _parse_analyze_payload(raw)
+        finally:
+            conn.close()
+    return executor
+
+
+_V1_WORKER_THREAD = None
+_V1_WORKER_STOP = None
+
+
+def _start_v1_worker():
+    """Start the v1 job-consumer thread (idempotent)."""
+    global _V1_WORKER_THREAD, _V1_WORKER_STOP
+    if _V1_WORKER_THREAD is not None and _V1_WORKER_THREAD.is_alive():
+        return
+    import job_runner
+    _V1_WORKER_STOP = threading.Event()
+    _V1_WORKER_THREAD, _V1_WORKER_STOP = job_runner.start_worker(
+        _build_v1_executor(), get_db, stop_event=_V1_WORKER_STOP,
+    )
+    print(f"[startup] v1 job worker started (thread={_V1_WORKER_THREAD.name})", flush=True)
+
+
+def _stop_v1_worker():
+    """Signal the v1 job-consumer thread to stop."""
+    global _V1_WORKER_THREAD, _V1_WORKER_STOP
+    if _V1_WORKER_STOP is not None:
+        _V1_WORKER_STOP.set()
+    _V1_WORKER_THREAD = None
+    _V1_WORKER_STOP = None
+
+
+if os.environ.get("STORYMAP_DISABLE_WORKER", "").lower() not in ("1", "true", "yes"):
+    _start_v1_worker()
 
 
 # ==================== 通用 ID 生成 ====================
