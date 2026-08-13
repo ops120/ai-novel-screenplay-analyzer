@@ -370,12 +370,29 @@ class TransferApiTest(unittest.TestCase):
     def setUp(self):
         from fastapi.testclient import TestClient
         import main
+        # Ensure the operation_jobs table has the columns that
+        # operation_runner.create_job() expects.  platform_service may have
+        # created it first with a different schema (no payload/result/error
+        # columns).
+        conn = main.get_db()
+        try:
+            for col_ddl in [
+                "ALTER TABLE operation_jobs ADD COLUMN payload TEXT NOT NULL DEFAULT '{}'",
+                "ALTER TABLE operation_jobs ADD COLUMN result TEXT NOT NULL DEFAULT '{}'",
+                "ALTER TABLE operation_jobs ADD COLUMN error TEXT NOT NULL DEFAULT ''",
+            ]:
+                try:
+                    conn.execute(col_ddl)
+                except Exception:
+                    pass  # column already exists
+        finally:
+            conn.close()
         self.client = TestClient(main.app)
 
     # --- upload flow ---
 
     def test_upload_create_patch_complete(self):
-        r = self.client.post("/api/uploads", json={
+        r = self.client.post("/api/v1/uploads", json={
             "expected_size": 5,
             "filename": "test.txt",
         })
@@ -384,7 +401,7 @@ class TransferApiTest(unittest.TestCase):
 
         # First chunk at offset 0
         r2 = self.client.patch(
-            f"/api/uploads/{uid}",
+            f"/api/v1/uploads/{uid}",
             content=b"hello",
             headers={"Upload-Offset": "0"},
         )
@@ -393,7 +410,7 @@ class TransferApiTest(unittest.TestCase):
 
         # Complete with correct hash
         good_hash = hashlib.sha256(b"hello").hexdigest()
-        r3 = self.client.post(f"/api/uploads/{uid}/complete", json={
+        r3 = self.client.post(f"/api/v1/uploads/{uid}/complete", json={
             "expected_sha256": good_hash,
         })
         self.assertEqual(r3.status_code, 200, r3.text)
@@ -401,12 +418,12 @@ class TransferApiTest(unittest.TestCase):
         self.assertEqual(r3.json()["sha256"], good_hash)
 
     def test_upload_wrong_offset(self):
-        r = self.client.post("/api/uploads", json={})
+        r = self.client.post("/api/v1/uploads", json={})
         uid = r.json()["upload_id"]
 
         # Skip to offset 5 without sending first 5 bytes.
         r2 = self.client.patch(
-            f"/api/uploads/{uid}",
+            f"/api/v1/uploads/{uid}",
             content=b"world",
             headers={"Upload-Offset": "5"},
         )
@@ -414,24 +431,24 @@ class TransferApiTest(unittest.TestCase):
         self.assertIn("Offset mismatch", r2.json()["detail"]["message"])
 
     def test_upload_hash_mismatch(self):
-        r = self.client.post("/api/uploads", json={})
+        r = self.client.post("/api/v1/uploads", json={})
         uid = r.json()["upload_id"]
         self.client.patch(
-            f"/api/uploads/{uid}",
+            f"/api/v1/uploads/{uid}",
             content=b"data",
             headers={"Upload-Offset": "0"},
         )
-        r2 = self.client.post(f"/api/uploads/{uid}/complete", json={
+        r2 = self.client.post(f"/api/v1/uploads/{uid}/complete", json={
             "expected_sha256": "0" * 64,
         })
         self.assertEqual(r2.status_code, 422, r2.text)
         self.assertIn("SHA-256", r2.json()["detail"]["message"])
 
     def test_upload_missing_offset_header(self):
-        r = self.client.post("/api/uploads", json={})
+        r = self.client.post("/api/v1/uploads", json={})
         uid = r.json()["upload_id"]
         r2 = self.client.patch(
-            f"/api/uploads/{uid}",
+            f"/api/v1/uploads/{uid}",
             content=b"data",
             # No Upload-Offset header
         )
@@ -439,7 +456,7 @@ class TransferApiTest(unittest.TestCase):
 
     def test_upload_not_found(self):
         r = self.client.patch(
-            "/api/uploads/nonexistent",
+            "/api/v1/uploads/nonexistent",
             content=b"data",
             headers={"Upload-Offset": "0"},
         )
@@ -447,12 +464,12 @@ class TransferApiTest(unittest.TestCase):
 
     def test_upload_expired(self):
         from services import transfer_service
-        r = self.client.post("/api/uploads", json={})
+        r = self.client.post("/api/v1/uploads", json={})
         uid = r.json()["upload_id"]
         # Backdate session.
         transfer_service._sessions[uid]["created_at"] = time.time() - 10000
         r2 = self.client.patch(
-            f"/api/uploads/{uid}",
+            f"/api/v1/uploads/{uid}",
             content=b"data",
             headers={"Upload-Offset": "0"},
         )
@@ -460,7 +477,7 @@ class TransferApiTest(unittest.TestCase):
         self.assertIn("expired", r2.json()["detail"]["message"])
 
     def test_upload_complete_not_found(self):
-        r = self.client.post("/api/uploads/nonexistent/complete", json={})
+        r = self.client.post("/api/v1/uploads/nonexistent/complete", json={})
         self.assertEqual(r.status_code, 404, r.text)
 
     # --- export/import job creation ---
@@ -471,13 +488,13 @@ class TransferApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         pid = r.json()["id"]
 
-        r2 = self.client.post("/api/export-jobs", json={"project_id": pid})
+        r2 = self.client.post("/api/v1/export-jobs", json={"project_id": pid})
         self.assertEqual(r2.status_code, 200, r2.text)
         self.assertIn("job_id", r2.json())
         self.assertEqual(r2.json()["kind"], "export")
 
     def test_create_backup_job(self):
-        r = self.client.post("/api/backup-jobs", json={})
+        r = self.client.post("/api/v1/backup-jobs", json={})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertIn("job_id", r.json())
         self.assertEqual(r.json()["kind"], "backup")
@@ -485,12 +502,12 @@ class TransferApiTest(unittest.TestCase):
     # --- health endpoints ---
 
     def test_live_endpoint(self):
-        r = self.client.get("/api/live")
+        r = self.client.get("/api/v1/admin/live")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["status"], "ok")
 
     def test_ready_endpoint(self):
-        r = self.client.get("/api/ready")
+        r = self.client.get("/api/v1/admin/ready")
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json()["ready"])
 
