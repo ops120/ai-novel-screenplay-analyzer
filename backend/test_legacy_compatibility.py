@@ -95,7 +95,7 @@ class LegacyCompatibilityTest(unittest.TestCase):
         try:
             rows = conn.execute(
                 "SELECT * FROM source_versions sv "
-                "JOIN source_documents sd ON sv.source_id = sd.id "
+                "JOIN sources sd ON sv.source_id = sd.id "
                 "WHERE sd.project_id=?",
                 (self.pid,),
             ).fetchall()
@@ -120,7 +120,7 @@ class LegacyCompatibilityTest(unittest.TestCase):
         try:
             rows = conn.execute(
                 "SELECT sv.id FROM source_versions sv "
-                "JOIN source_documents sd ON sv.source_id = sd.id "
+                "JOIN sources sd ON sv.source_id = sd.id "
                 "WHERE sd.project_id=?",
                 (self.pid,),
             ).fetchall()
@@ -377,7 +377,7 @@ class PlatformSchemaTest(unittest.TestCase):
             ).fetchall()]
         finally:
             conn.close()
-        for t in ("analysis_jobs", "analysis_job_chunks", "source_documents",
+        for t in ("analysis_jobs", "analysis_job_chunks", "sources",
                   "source_versions", "result_sets", "result_entities",
                   "result_relationships", "project_result_heads"):
             self.assertIn(t, tables, f"Platform table {t} should exist")

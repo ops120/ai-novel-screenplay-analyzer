@@ -65,8 +65,22 @@ import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
 import progress_repository
 import task_engine
 import platform_service
+from api_v1.router import router as v1_router
+from fastapi.openapi.utils import get_openapi
 
-app = FastAPI()
+app = FastAPI(openapi_url=None)
+
+# ---------- v1 platform protocol ----------
+@app.get("/api/v1/openapi.json", include_in_schema=False)
+def v1_openapi():
+    """Filtered OpenAPI schema — only v1 routes."""
+    return get_openapi(
+        title="AI Novel Analyzer — v1 Platform API",
+        version="1.0.0",
+        routes=v1_router.routes,
+    )
+
+app.include_router(v1_router, prefix="/api/v1")
 
 # ---------- Fix-2：CORS 精确白名单（v6 移除 "null"，避免 iframe sandbox 攻击） ----------
 # Web 生产环境通过同源 /api 访问，无需 CORS；以下白名单仅供本地开发服务器。
@@ -929,6 +943,7 @@ def list_projs():
                     0
                 ) AS lastUpdateAt
             FROM projects p
+            WHERE p.archived_at IS NULL
         """).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -969,17 +984,20 @@ def add_proj(p: ProjectIn):
 
 @app.delete("/api/projects/{pid}")
 def delete_proj(pid: str):
-    """删除项目及其所有数据。Fix-3：兼容旧 hex ID 与新 22 字符 ID。"""
-    # v27: cancel running engine tasks first; FK CASCADE will clean tasks rows.
+    """删除项目（软归档）。Fix-3：兼容旧 hex ID 与新 22 字符 ID。"""
+    # v27: cancel running engine tasks first.
     try:
         task_engine.cancel_tasks_for_project(pid)
     except Exception as _e:
         print(f"warn: cancel_tasks_for_project({pid}) failed: {_e}", flush=True)
     conn = get_db()
     try:
-        conn.execute("DELETE FROM projects WHERE id=?", (pid,))
-        conn.execute("DELETE FROM nodes WHERE project_id=?", (pid,))
-        conn.execute("DELETE FROM edges WHERE project_id=?", (pid,))
+        # Platform: soft archive instead of physical delete
+        now = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        conn.execute(
+            "UPDATE projects SET archived_at=?, revision=revision+1 WHERE id=? AND archived_at IS NULL",
+            (now, pid),
+        )
         conn.commit()
     finally:
         conn.close()

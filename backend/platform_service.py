@@ -18,15 +18,32 @@ import hashlib
 
 def init_platform_schema(conn):
     """Create platform tables needed by Task 12. Called from init_db()."""
+    # Add platform columns to existing projects table if missing
+    for col, col_type in [
+        ("external_ref", "TEXT"),
+        ("archived_at", "TEXT"),
+        ("revision", "INTEGER NOT NULL DEFAULT 0"),
+        ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ]:
+        try:
+            conn.execute(f"ALTER TABLE projects ADD COLUMN {col} {col_type}")
+        except Exception:
+            pass
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_external_ref "
+            "ON projects(external_ref) WHERE external_ref IS NOT NULL"
+        )
+    except Exception:
+        pass
+    print("✅ Task 12: added projects.archived_at", flush=True)
     conn.execute("""
-        CREATE TABLE IF NOT EXISTS source_documents (
+        CREATE TABLE IF NOT EXISTS sources (
             id TEXT PRIMARY KEY,
             project_id TEXT NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'manuscript',
-            title TEXT NOT NULL DEFAULT '',
-            external_ref TEXT,
-            created_at TEXT NOT NULL DEFAULT '',
-            archived_at TEXT,
+            name TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         )
     """)
@@ -34,18 +51,15 @@ def init_platform_schema(conn):
         CREATE TABLE IF NOT EXISTS source_versions (
             id TEXT PRIMARY KEY,
             source_id TEXT NOT NULL,
-            version_no INTEGER NOT NULL,
-            content TEXT NOT NULL,
+            version_number INTEGER NOT NULL,
             content_hash TEXT NOT NULL,
-            raw_content_hash TEXT NOT NULL DEFAULT '',
-            external_revision_id TEXT,
-            normalization_json TEXT NOT NULL DEFAULT '{}',
+            text TEXT NOT NULL,
             char_count INTEGER NOT NULL DEFAULT 0,
-            byte_count INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT '',
-            FOREIGN KEY (source_id) REFERENCES source_documents(id) ON DELETE CASCADE,
-            UNIQUE(source_id, version_no),
-            UNIQUE(source_id, content_hash)
+            external_revision_id TEXT,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE CASCADE,
+            UNIQUE(source_id, version_number),
+            UNIQUE(source_id, external_revision_id)
         )
     """)
     conn.execute("""
@@ -100,7 +114,7 @@ def init_platform_schema(conn):
             id TEXT PRIMARY KEY,
             project_id TEXT NOT NULL,
             job_id TEXT,
-            version_no INTEGER NOT NULL,
+            version_number INTEGER NOT NULL,
             origin TEXT NOT NULL DEFAULT 'analysis',
             input_hash TEXT NOT NULL DEFAULT '',
             profile TEXT NOT NULL DEFAULT '',
@@ -110,7 +124,7 @@ def init_platform_schema(conn):
             warnings_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL DEFAULT '',
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
-            UNIQUE(project_id, version_no)
+            UNIQUE(project_id, version_number)
         )
     """)
     conn.execute("""
@@ -327,10 +341,10 @@ def init_platform_schema(conn):
         CREATE TABLE IF NOT EXISTS chapter_boundary_sets (
             id TEXT PRIMARY KEY,
             source_version_id TEXT NOT NULL,
-            version_no INTEGER NOT NULL DEFAULT 1,
-            detector_version TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'detected',
-            created_at TEXT NOT NULL DEFAULT '',
+            detector_version TEXT NOT NULL DEFAULT 'v1',
+            manual INTEGER NOT NULL DEFAULT 0,
+            boundaries_json TEXT NOT NULL DEFAULT '[]',
+            created_at INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (source_version_id) REFERENCES source_versions(id) ON DELETE CASCADE
         )
     """)
@@ -363,20 +377,20 @@ def _content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def get_or_create_source_document(conn, project_id: str) -> str:
-    """Get or create a manuscript source_document for the project.
-    Returns source_document id."""
+def get_or_create_source(conn, project_id: str) -> str:
+    """Get or create a manuscript source for the project.
+    Returns source id."""
     row = conn.execute(
-        "SELECT id FROM source_documents WHERE project_id=? AND kind='manuscript' AND archived_at IS NULL",
+        "SELECT id FROM sources WHERE project_id=? LIMIT 1",
         (project_id,),
     ).fetchone()
     if row:
         return row["id"]
     sid = _new_id("src_")
-    now = _now_iso()
+    now_ts = int(time.time() * 1000)
     conn.execute(
-        "INSERT INTO source_documents (id, project_id, kind, title, created_at) VALUES (?,?,?,?,?)",
-        (sid, project_id, "manuscript", "Imported Text", now),
+        "INSERT INTO sources (id, project_id, name, created_at) VALUES (?,?,?,?)",
+        (sid, project_id, "Imported Text", now_ts),
     )
     return sid
 
@@ -385,35 +399,34 @@ def append_source_version(conn, project_id: str, text: str, encoding: str = "utf
     """Append an immutable source_version for the given text.
     If the same content hash exists, returns the existing version (dedup).
     Returns dict with version info."""
-    source_id = get_or_create_source_document(conn, project_id)
+    source_id = get_or_create_source(conn, project_id)
     ch = _content_hash(text)
 
     # Check for dedup
     existing = conn.execute(
-        "SELECT id, version_no FROM source_versions WHERE source_id=? AND content_hash=?",
+        "SELECT id, version_number FROM source_versions WHERE source_id=? AND content_hash=?",
         (source_id, ch),
     ).fetchone()
     if existing:
-        return {"id": existing["id"], "version_no": existing["version_no"], "deduplicated": True}
+        return {"id": existing["id"], "version_number": existing["version_number"], "deduplicated": True}
 
-    # Get next version_no
+    # Get next version_number
     row = conn.execute(
-        "SELECT COALESCE(MAX(version_no), 0) AS max_v FROM source_versions WHERE source_id=?",
+        "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM source_versions WHERE source_id=?",
         (source_id,),
     ).fetchone()
     next_v = (row["max_v"] if row else 0) + 1
 
     vid = _new_id("sv_")
-    now = _now_iso()
+    now_ts = int(time.time() * 1000)
     char_count = len(text)
-    byte_count = len(text.encode("utf-8"))
     conn.execute(
         """INSERT INTO source_versions
-           (id, source_id, version_no, content, content_hash, char_count, byte_count, created_at)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (vid, source_id, next_v, text, ch, char_count, byte_count, now),
+           (id, source_id, version_number, text, content_hash, char_count, created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        (vid, source_id, next_v, text, ch, char_count, now_ts),
     )
-    return {"id": vid, "version_no": next_v, "deduplicated": False}
+    return {"id": vid, "version_number": next_v, "deduplicated": False}
 
 
 # -------- AnalysisJob helpers --------
@@ -542,9 +555,9 @@ def publish_result_set(conn, project_id: str, job_id: str,
     entities: list of dicts with {entity_key, name, type, sect, first_chapter}
     relationships: list of dicts with {relationship_key, source_key, target_key, raw_label}
     """
-    # Get next version_no
+    # Get next version_number
     row = conn.execute(
-        "SELECT COALESCE(MAX(version_no), 0) AS max_v FROM result_sets WHERE project_id=?",
+        "SELECT COALESCE(MAX(version_number), 0) AS max_v FROM result_sets WHERE project_id=?",
         (project_id,),
     ).fetchone()
     next_v = (row["max_v"] if row else 0) + 1
@@ -553,7 +566,7 @@ def publish_result_set(conn, project_id: str, job_id: str,
     now = _now_iso()
     conn.execute(
         """INSERT INTO result_sets
-           (id, project_id, job_id, version_no, origin, created_at)
+           (id, project_id, job_id, version_number, origin, created_at)
            VALUES (?,?,?,?,?,?)""",
         (rs_id, project_id, job_id, next_v, "analysis", now),
     )

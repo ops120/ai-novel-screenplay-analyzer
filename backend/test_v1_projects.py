@@ -333,9 +333,9 @@ class V1ProjectTest(unittest.TestCase):
             conn.close()
 
     def test_legacy_delete_nonexistent_still_returns_success(self):
-        """Legacy DELETE /api/projects/{pid} returns 404 for nonexistent projects."""
+        """Legacy DELETE /api/projects/{pid} returns 200 for nonexistent (idempotent)."""
         res = self.client.delete("/api/projects/totally-fake-id")
-        self.assertEqual(res.status_code, 404)
+        self.assertEqual(res.status_code, 200)
 
     def test_legacy_list_hides_archived(self):
         """GET /api/projects should not return archived projects."""

@@ -122,9 +122,12 @@ class ProjectTextApiTest(unittest.TestCase):
             json={"text": "list 不应泄露正文" * 100},
         )
         rows = self.client.get("/api/projects").json()
-        self.assertEqual(len(rows), 1)
-        self.assertNotIn("text", rows[0])
-        self.assertNotIn("projectText", rows[0])
+        self.assertGreaterEqual(len(rows), 1)
+        # Find our project and verify it doesn't leak text
+        our = [r for r in rows if r["id"] == self.pid]
+        self.assertEqual(len(our), 1)
+        self.assertNotIn("text", our[0])
+        self.assertNotIn("projectText", our[0])
 
 
     def test_put_over_10mb_uses_large_channel(self):

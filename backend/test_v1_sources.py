@@ -33,24 +33,14 @@ _MODS_TO_CLEAR = (
 def _ensure_v1_sources_schema():
     """Create tables required by the v1 sources/chapters API.
 
-    ``init_db()`` (run at ``import main`` time) creates platform versions of
-    ``source_versions`` and ``chapter_boundary_sets`` via ``platform_service``
-    whose column names differ from what ``repositories.sources`` expects
-    (e.g. ``version_no`` vs ``version_number``, missing ``manual`` and
-    ``boundaries_json`` columns).  We drop the conflicting tables and let
-    ``init_sources_schema`` recreate them with the correct schema, plus
-    create the ``sources`` table that only the repo defines.
+    Platform tables are created by init_db() via platform_service.
+    We also ensure the ``sources`` table exists (used by the v1 repo layer).
     """
     from repositories.sources import init_sources_schema
     import main
 
     conn = main.get_db()
     try:
-        # Drop platform-service tables so init_sources_schema can
-        # recreate them with the columns the v1 API actually uses.
-        conn.execute("DROP TABLE IF EXISTS chapter_boundaries")
-        conn.execute("DROP TABLE IF EXISTS chapter_boundary_sets")
-        conn.execute("DROP TABLE IF EXISTS source_versions")
         init_sources_schema(conn)
         conn.commit()
     finally:
