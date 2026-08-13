@@ -45,38 +45,50 @@ class MaintenanceApiTest(unittest.TestCase):
     def setUp(self):
         from fastapi.testclient import TestClient
         import main
+        import operation_runner
+        # Stop any lingering background execution loop from a prior test.
+        operation_runner.stop_execution_loop()
+        # platform_service creates operation_jobs with a different schema;
+        # drop and recreate with operation_runner's schema.
+        conn = main.get_db()
+        try:
+            conn.execute("DROP TABLE IF EXISTS operation_jobs")
+            operation_runner.init_operation_schema(conn)
+            conn.commit()
+        finally:
+            conn.close()
         self.client = TestClient(main.app)
         # Reset maintenance mode between tests.
-        import operation_runner
         operation_runner.set_maintenance_mode(False)
 
     def tearDown(self):
         import operation_runner
+        operation_runner.stop_execution_loop()
         operation_runner.set_maintenance_mode(False)
 
     # --- restore admin-only ---
 
     def test_restore_requires_admin_token(self):
-        """POST /api/restore-jobs without admin token returns 403."""
-        r = self.client.post("/api/restore-jobs", json={
+        """POST /api/v1/restore-jobs without admin token returns 403."""
+        r = self.client.post("/api/v1/restore-jobs", json={
             "backup_path": "/some/path.db",
         })
         self.assertEqual(r.status_code, 403, r.text)
         self.assertEqual(r.json()["detail"]["error"], "admin_required")
 
     def test_restore_with_wrong_token(self):
-        """POST /api/restore-jobs with wrong token returns 403."""
+        """POST /api/v1/restore-jobs with wrong token returns 403."""
         r = self.client.post(
-            "/api/restore-jobs",
+            "/api/v1/restore-jobs",
             json={"backup_path": "/some/path.db"},
             headers={"X-Admin-Token": "wrong-token"},
         )
         self.assertEqual(r.status_code, 403, r.text)
 
     def test_restore_with_valid_token_and_missing_file(self):
-        """POST /api/restore-jobs with valid token but missing file returns 404."""
+        """POST /api/v1/restore-jobs with valid token but missing file returns 404."""
         r = self.client.post(
-            "/api/restore-jobs",
+            "/api/v1/restore-jobs",
             json={"backup_path": "/nonexistent/backup.db"},
             headers={"X-Admin-Token": self.ADMIN_TOKEN},
         )
@@ -84,7 +96,7 @@ class MaintenanceApiTest(unittest.TestCase):
         self.assertEqual(r.json()["detail"]["error"], "backup_not_found")
 
     def test_restore_with_valid_token_and_valid_file(self):
-        """POST /api/restore-jobs with valid token and file creates a job."""
+        """POST /api/v1/restore-jobs with valid token and file creates a job."""
         # Create a valid SQLite backup file.
         backup_fd, backup_path = tempfile.mkstemp(suffix=".db")
         os.close(backup_fd)
@@ -94,7 +106,7 @@ class MaintenanceApiTest(unittest.TestCase):
 
         try:
             r = self.client.post(
-                "/api/restore-jobs",
+                "/api/v1/restore-jobs",
                 json={"backup_path": backup_path},
                 headers={"X-Admin-Token": self.ADMIN_TOKEN},
             )
@@ -110,37 +122,37 @@ class MaintenanceApiTest(unittest.TestCase):
     # --- maintenance mode / ready ---
 
     def test_ready_returns_503_in_maintenance_mode(self):
-        """When maintenance mode is active, /api/ready returns 503."""
+        """When maintenance mode is active, /api/v1/admin/ready returns 503."""
         import operation_runner
         operation_runner.set_maintenance_mode(True)
-        r = self.client.get("/api/ready")
+        r = self.client.get("/api/v1/admin/ready")
         self.assertEqual(r.status_code, 503, r.text)
         self.assertEqual(r.json()["detail"]["error"], "maintenance_mode")
 
     def test_live_returns_200_in_maintenance_mode(self):
-        """/api/live always returns 200 even during maintenance."""
+        """/api/v1/admin/live always returns 200 even during maintenance."""
         import operation_runner
         operation_runner.set_maintenance_mode(True)
-        r = self.client.get("/api/live")
+        r = self.client.get("/api/v1/admin/live")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["status"], "ok")
 
     def test_ready_returns_200_after_maintenance_cleared(self):
-        """After maintenance mode is cleared, /api/ready returns 200."""
+        """After maintenance mode is cleared, /api/v1/admin/ready returns 200."""
         import operation_runner
         operation_runner.set_maintenance_mode(True)
-        r1 = self.client.get("/api/ready")
+        r1 = self.client.get("/api/v1/admin/ready")
         self.assertEqual(r1.status_code, 503)
         operation_runner.set_maintenance_mode(False)
-        r2 = self.client.get("/api/ready")
+        r2 = self.client.get("/api/v1/admin/ready")
         self.assertEqual(r2.status_code, 200)
 
     # --- backup ---
 
     def test_backup_job_creates_backup(self):
-        """POST /api/backup-jobs creates a job; running it produces a backup file."""
+        """POST /api/v1/backup-jobs creates a job; running it produces a backup file."""
         import operation_runner
-        r = self.client.post("/api/backup-jobs", json={})
+        r = self.client.post("/api/v1/backup-jobs", json={})
         self.assertEqual(r.status_code, 200, r.text)
         job_id = r.json()["job_id"]
 
@@ -167,8 +179,8 @@ class MaintenanceApiTest(unittest.TestCase):
     # --- purge ---
 
     def test_purge_requires_admin_token(self):
-        """POST /api/maintenance-jobs without admin token returns 403."""
-        r = self.client.post("/api/maintenance-jobs", json={
+        """POST /api/v1/maintenance-jobs without admin token returns 403."""
+        r = self.client.post("/api/v1/maintenance-jobs", json={
             "kind": "purge",
             "project_id": "p1",
             "revision": "0",
@@ -177,9 +189,9 @@ class MaintenanceApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 403, r.text)
 
     def test_purge_requires_revision_and_token(self):
-        """POST /api/maintenance-jobs for purge requires all fields."""
+        """POST /api/v1/maintenance-jobs for purge requires all fields."""
         r = self.client.post(
-            "/api/maintenance-jobs",
+            "/api/v1/maintenance-jobs",
             json={"kind": "purge", "project_id": "p1"},
             headers={"X-Admin-Token": self.ADMIN_TOKEN},
         )
@@ -196,12 +208,12 @@ class MaintenanceApiTest(unittest.TestCase):
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute(
             "INSERT INTO nodes (id, label, sect, project_id) VALUES (?,?,?,?)",
-            ("n1", "Alice", "", pid),
+            ("nw1", "Alice", "", pid),
         )
         conn.execute(
             "INSERT INTO edges (id, source, target, label, project_id, occurrence) "
             "VALUES (?,?,?,?,?,?)",
-            ("e1", "n1", "n1", "self", pid, 1),
+            ("ew1", "nw1", "nw1", "self", pid, 1),
         )
         conn.commit()
         conn.close()
@@ -209,7 +221,7 @@ class MaintenanceApiTest(unittest.TestCase):
         # Try purge with wrong revision.
         import operation_runner
         r2 = self.client.post(
-            "/api/maintenance-jobs",
+            "/api/v1/maintenance-jobs",
             json={
                 "kind": "purge",
                 "project_id": pid,
@@ -242,19 +254,19 @@ class MaintenanceApiTest(unittest.TestCase):
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute(
             "INSERT INTO nodes (id, label, sect, project_id) VALUES (?,?,?,?)",
-            ("n1", "Bob", "", pid),
+            ("nc1", "Bob", "", pid),
         )
         conn.execute(
             "INSERT INTO edges (id, source, target, label, project_id, occurrence) "
             "VALUES (?,?,?,?,?,?)",
-            ("e1", "n1", "n1", "self", pid, 1),
+            ("ec1", "nc1", "nc1", "self", pid, 1),
         )
         conn.commit()
         conn.close()
 
         # Correct revision = edge count = 1.
         r2 = self.client.post(
-            "/api/maintenance-jobs",
+            "/api/v1/maintenance-jobs",
             json={
                 "kind": "purge",
                 "project_id": pid,
@@ -295,7 +307,7 @@ class MaintenanceApiTest(unittest.TestCase):
 
         try:
             r = self.client.post(
-                "/api/restore-jobs",
+                "/api/v1/restore-jobs",
                 json={"backup_path": bad_path},
                 headers={"X-Admin-Token": self.ADMIN_TOKEN},
             )
@@ -341,6 +353,16 @@ class OperationRunnerUnitTest(unittest.TestCase):
     def setUp(self):
         import main  # ensure DB is initialized
         import operation_runner
+        # platform_service creates operation_jobs with a different schema;
+        # drop and recreate with operation_runner's schema.
+        conn = main.get_db()
+        try:
+            conn.execute("DROP TABLE IF EXISTS operation_jobs")
+            operation_runner.init_operation_schema(conn)
+            conn.execute("DELETE FROM operation_jobs")
+            conn.commit()
+        finally:
+            conn.close()
         self.runner = operation_runner
 
     def test_mark_stale_jobs_interrupted(self):
