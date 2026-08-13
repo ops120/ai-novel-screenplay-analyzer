@@ -57,7 +57,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ConfigDict, AliasChoices, ValidationError, field_validator
 from openai import OpenAI
 from typing import Optional, List, Any
-import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time
+import sqlite3, secrets, json, re, os, asyncio, base64, hashlib, socket, time, threading
 
 # GBK 控制台兼容：启动日志含 emoji（✅⚠️），Windows cmd 默认 GBK 会抛 UnicodeEncodeError
 # 导致底座无法启动。强制 stdout/stderr UTF-8，并用 errors='replace' 兜底任何编码问题。

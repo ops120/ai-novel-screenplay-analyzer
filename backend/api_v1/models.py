@@ -61,7 +61,17 @@ class ModelUpdate(BaseModel):
 
 @router.get("")
 def list_models():
-    return model_service.list_models()
+    try:
+        return model_service.list_models()
+    except Exception as e:
+        # Defensive: encrypt_ciphertext mismatch or DB schema drift. Return a
+        # structured 500 instead of letting an unhandled OperationalError
+        # bubble up — clients (e.g. test-connection probes) should get a
+        # clear "cannot read models" signal rather than an opaque 500.
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "models_unavailable", "message": str(e)[:300]},
+        )
 
 
 @router.post("", status_code=201)

@@ -62,7 +62,8 @@ class V1ContractTest(unittest.TestCase):
         self.assertEqual(body["api_version"], "v1")
         self.assertIn("features", body)
         self.assertIn("result_sets", body["features"])
-        self.assertFalse(body["features"]["result_sets"])
+        # result_sets is now implemented (capabilities reflects real state)
+        self.assertTrue(body["features"]["result_sets"])
 
     def test_capabilities_feature_flags(self):
         res = self.client.get("/api/v1/capabilities")

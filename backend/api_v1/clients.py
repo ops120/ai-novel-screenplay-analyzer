@@ -177,6 +177,7 @@ async def create_pairing_code_route(request: Request):
         "status": "success",
         "pairing_code": raw_code,
         "expires_at": expires_at,
+        "ttl_seconds": PAIRING_CODE_TTL_SECONDS,
     }
 
     # Store idempotency

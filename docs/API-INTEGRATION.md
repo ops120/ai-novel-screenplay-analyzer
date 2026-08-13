@@ -473,11 +473,37 @@ curl http://localhost:28000/api/v1/openapi.json > openapi.json
 
 #### `POST /sources/{source_id}/versions/{version_id}/chapter-detection`
 
-触发章节检测。
+触发章节检测（同步执行）。
+
+**请求**（body 必填）：
+```json
+{
+  "detector_version": "v1"
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `detector_version` | string | 否 | 章节检测器版本，默认 `"v1"` |
+
+**响应** (200)：
+```json
+{
+  "boundary_set_id": "cbs_xxx",
+  "source_version_id": "ver_xxx",
+  "detector_version": "v1",
+  "boundaries": [
+    {"ordinal": 0, "title": "第一章", "start_offset": 0, "end_offset": 1234, "confidence": 1.0, "detector": "v1"}
+  ],
+  "cached": false
+}
+```
+
+> **关键**：body 必填（即使只传默认 `detector_version`），不传 body 会 422。
 
 #### `GET /sources/{source_id}/versions/{version_id}/boundaries`
 
-获取章节边界。
+获取章节边界（最近一次检测结果）。
 
 ---
 
@@ -490,29 +516,45 @@ curl http://localhost:28000/api/v1/openapi.json > openapi.json
 **请求**：
 ```json
 {
+  "source_version_ids": ["ver_abc123"],
   "profile": "default",
   "model_id": "optional-model-id",
   "options": {
     "chunk_size": 2000,
     "concurrency": 4
   },
-  "external_ref": "your-internal-id"
+  "external_ref": "your-internal-id",
+  "prompt_version": "v1"
 }
 ```
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `profile` | string | 否 | 分析配置 |
-| `model_id` | string | 否 | 指定模型（省略则用默认） |
-| `options` | object | 否 | 分析选项 |
-| `external_ref` | string | 否 | 你的内部 ID（唯一） |
+| `source_version_ids` | string[] | **是** | 要分析的所有正文版本 ID（按顺序一一对应 worker 的 chunk）；空数组 = 使用项目当前最新 source version |
+| `profile` | string | 否 | 分析配置，默认 `"default"` |
+| `model_id` | string | 否 | 指定模型 ID；省略则用默认模型；无默认则 409 `MODEL_NOT_CONFIGURED` |
+| `options` | object | 否 | 分析选项（chunk_size / concurrency 等） |
+| `external_ref` | string | 否 | 你的内部唯一 ID（用于幂等去重） |
+| `prompt_version` | string | 否 | 提示词版本，默认 `"v1"` |
 
 **响应** (201)：
 ```json
 {
   "id": "job_abc123",
-  "project_id": "proj_xyz",
+  "source_version_ids": ["ver_abc123"],
+  "profile": "default",
+  "model_id": "llm_xxx",
   "status": "queued",
+  "total_chunks": 1,
+  "result_set_id": null,
+  "worker_id": null,
+  "lease_expires_at": null,
+  "created_at": "2026-08-13T07:00:00",
+  "updated_at": "2026-08-13T07:00:00"
+}
+```
+
+> **关键**：必须带 `source_version_ids`，否则 422 `invalid_payload`。worker 按顺序消费每个 source version（chunk 0 = 第一个 source version，chunk 1 = 第二个，依此类推）。
   "total_chunks": 10,
   "completed_chunks": 0,
   "created_at": "2026-08-13T06:00:00"
@@ -801,17 +843,22 @@ es.addEventListener('result_set.published', (e) => {
 
 | Code | 说明 |
 |------|------|
-| `VALIDATION_ERROR` | 请求参数校验失败 |
-| `NOT_FOUND` | 资源不存在 |
+| `VALIDATION_ERROR` / `invalid_payload` | 请求参数校验失败（422） |
+| `NOT_FOUND` / `project_not_found` | 资源不存在（404） |
 | `CONFLICT` | 状态冲突 |
-| `IDEMPOTENCY_CONFLICT` | 幂等键冲突（同键不同请求体） |
-| `INVALID_JOB_TRANSITION` | 非法任务状态转换 |
-| `GRAPH_TOO_LARGE` | 图谱超过 20,000 条关系 |
-| `MODEL_NOT_CONFIGURED` | 未配置默认模型 |
-| `LEGACY_TASK_ACTIVE` | 旧任务仍在运行 |
-| `INSUFFICIENT_SCOPE` | 权限不足 |
+| `IDEMPOTENCY_CONFLICT` | 幂等键冲突（同键不同请求体，409） |
+| `INVALID_JOB_TRANSITION` | 非法任务状态转换（409） |
+| `GRAPH_TOO_LARGE` | 图谱超过 20,000 条关系（422） |
+| `MODEL_NOT_CONFIGURED` | 任务未指定 model_id 且无默认模型（409） |
+| `LEGACY_TASK_ACTIVE` | 旧任务仍在运行（兼容期） |
+| `INSUFFICIENT_SCOPE` | 权限不足（403） |
+| `missing_token` | 未携带 Authorization Header（401，鉴权启用时） |
+| `invalid_token` | token 无效或已撤销（401） |
+| `invalid_scope` | 请求的 scope 不在白名单（422） |
+| `rate_limited` | 配对码请求频率超限（429） |
+| `models_unavailable` | 模型读取失败（500，加密列不一致等） |
 
----
+> **注意**：当前版本未强制鉴权，所有端点可直连。鉴权启用后错误码如上。
 
 ## 分页
 
@@ -927,6 +974,42 @@ python backend/main.py --host 0.0.0.0 --port 28000
 - 模型密钥: AES-256-GCM 加密存储
 - 传输: 生产环境建议 TLS 反向代理
 - 配对码: HMAC-SHA256 签名，服务重启自动失效
+
+### Q: 如何设置默认模型？
+
+任务提交时不传 `model_id` 必须有默认模型，否则 409 `MODEL_NOT_CONFIGURED`。
+
+```bash
+# 方法一：通过 v1 API
+curl -X PATCH http://localhost:28000/api/v1/models/llm_xxx \
+  -H 'Content-Type: application/json' \
+  -d '{"is_default": true}'
+
+# 方法二：直接更新数据库
+sqlite3 storymap.db "UPDATE llm_models SET is_default=1 WHERE id='llm_xxx';"
+```
+
+### Q: 如何启动底座？DB 路径在哪？
+
+**必须从仓库根目录启动**，DB 默认在 `<repo>/storymap.db`。
+
+```bash
+cd /path/to/ai-novel-screenplay-analyzer   # 仓库根目录
+python backend/main.py                     # 启动后端
+```
+
+如果从 `backend/` 目录启动，DB 会跑到 `backend/storymap.db`（空库陷阱，启动时显示 `Task 12: added projects.archived_at` 但表都为空）。可通过环境变量显式指定：
+
+```bash
+export STORYMAP_DB=/absolute/path/to/storymap.db
+python backend/main.py
+```
+
+Windows 一键启动脚本 `start.cmd` 已正确处理此路径。
+
+### Q: v1 worker 自动启动吗？
+
+是。`main.py` 启动时会自动拉起 v1 job consumer 守护线程（`STORYMAP_DISABLE_WORKER=1` 可禁用）。Worker 持续轮询 `analysis_jobs` 表的 `queued` 状态，按 `created_at` 顺序消费。
 
 ### Q: 性能限制？
 
