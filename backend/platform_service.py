@@ -30,6 +30,20 @@ def init_platform_schema(conn):
             conn.execute(f"ALTER TABLE projects ADD COLUMN {col} {col_type}")
         except Exception:
             pass
+    # v003: add secret-encryption columns to llm_models if missing
+    _existing_model_cols = {c[1] for c in conn.execute("PRAGMA table_info(llm_models)").fetchall()}
+    for _col, _ct in [
+        ("api_key_ciphertext", "TEXT"),
+        ("key_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("secret_migrated_at", "TEXT"),
+        ("archived_at", "TEXT"),
+        ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ]:
+        if _col not in _existing_model_cols:
+            try:
+                conn.execute(f"ALTER TABLE llm_models ADD COLUMN {_col} {_ct}")
+            except Exception:
+                pass
     try:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_external_ref "

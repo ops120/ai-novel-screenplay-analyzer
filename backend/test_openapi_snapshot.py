@@ -30,12 +30,20 @@ def _load_snapshot():
 
 
 def _load_current():
-    # Import app and get current spec
+    # Import app and get the v1-only spec (same source as /api/v1/openapi.json).
+    # main.app.openapi() would include the legacy /api/* routes AND the
+    # /api/v1 prefix, which does not match the committed v1 snapshot.
     backend_dir = os.path.join(REPO_ROOT, "backend")
     if backend_dir not in sys.path:
         sys.path.insert(0, backend_dir)
     import main
-    return main.app.openapi()
+    from fastapi.openapi.utils import get_openapi
+    from api_v1.router import router as v1_router
+    return get_openapi(
+        title="AI Novel Analyzer — v1 Platform API",
+        version="1.0.0",
+        routes=v1_router.routes,
+    )
 
 
 def _extract_paths_and_methods(spec):
