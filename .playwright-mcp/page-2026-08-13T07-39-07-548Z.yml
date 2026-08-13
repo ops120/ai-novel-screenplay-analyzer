@@ -1,4 +1,0 @@
-- generic [active] [ref=e1]:
-  - link "跳至内容" [ref=e2] [cursor=pointer]:
-    - /url: "#start-of-content"
-  - contentinfo

@@ -128,3 +128,4 @@ _ui_shot*.png
 .claude/worktrees/
 # 数据库备份（任何后缀变体，防止 git add -A 误加）
 *.db.*
+.playwright-mcp/
