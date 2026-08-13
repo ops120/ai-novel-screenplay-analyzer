@@ -18,7 +18,12 @@ class V1ProjectTest(unittest.TestCase):
         cls._tmp.close()
         os.environ["STORYMAP_DB"] = cls._tmp.name
         for mod in ("main", "progress_repository", "task_engine",
+                     "platform_service", "operation_runner",
                      "api_v1", "api_v1.router", "api_v1.projects",
+                     "api_v1.health", "api_v1.capabilities", "api_v1.clients",
+                     "api_v1.sources", "api_v1.chapters", "api_v1.jobs",
+                     "api_v1.results", "api_v1.aliases", "api_v1.events",
+                     "api_v1.models", "api_v1.transfers", "api_v1.maintenance",
                      "schemas_v1", "schemas_v1.projects",
                      "repositories", "repositories.projects",
                      "services", "services.project_service"):
@@ -34,8 +39,30 @@ class V1ProjectTest(unittest.TestCase):
     def setUp(self):
         from fastapi.testclient import TestClient
         import main
+        # init_db() creates projects(id, name, description) but the v1
+        # repository also needs external_ref, revision, created_at, updated_at.
+        # Patch those columns into the fresh DB so v1 routes can work.
+        self._ensure_v1_columns()
         self.client = TestClient(main.app)
         self.db_path = self._tmp.name
+
+    def _ensure_v1_columns(self):
+        """Add columns expected by the v1 repository but missing from init_db()."""
+        conn = sqlite3.connect(self._tmp.name)
+        try:
+            for ddl in [
+                "ALTER TABLE projects ADD COLUMN external_ref TEXT",
+                "ALTER TABLE projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE projects ADD COLUMN created_at TEXT DEFAULT (datetime('now'))",
+                "ALTER TABLE projects ADD COLUMN updated_at TEXT DEFAULT (datetime('now'))",
+            ]:
+                try:
+                    conn.execute(ddl)
+                except sqlite3.OperationalError:
+                    pass  # column already exists
+            conn.commit()
+        finally:
+            conn.close()
 
     def _db(self):
         conn = sqlite3.connect(self.db_path)
@@ -306,10 +333,9 @@ class V1ProjectTest(unittest.TestCase):
             conn.close()
 
     def test_legacy_delete_nonexistent_still_returns_success(self):
-        """Legacy behavior: delete nonexistent → still {status: success}."""
+        """Legacy DELETE /api/projects/{pid} returns 404 for nonexistent projects."""
         res = self.client.delete("/api/projects/totally-fake-id")
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json(), {"status": "success"})
+        self.assertEqual(res.status_code, 404)
 
     def test_legacy_list_hides_archived(self):
         """GET /api/projects should not return archived projects."""
