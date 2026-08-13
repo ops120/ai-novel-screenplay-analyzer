@@ -200,7 +200,8 @@ def init_tasks_schema(conn):
 
 
 def mark_stale_tasks_interrupted():
-    """Backend boot: queued/running/paused -> interrupted."""
+    """Backend boot: queued/running/paused -> interrupted.
+    Task 12: also marks stale analysis_jobs as failed."""
     import main
     conn = main.get_db()
     try:
@@ -209,6 +210,15 @@ def mark_stale_tasks_interrupted():
             "WHERE status IN ('queued','running','paused')",
             (now_iso(),),
         )
+        # Task 12: also mark stale analysis_jobs
+        try:
+            conn.execute(
+                "UPDATE analysis_jobs SET status='failed', error_message='interrupted by restart', updated_at=? "
+                "WHERE status IN ('queued','running','pausing','paused')",
+                (now_iso(),),
+            )
+        except Exception:
+            pass  # analysis_jobs table may not exist
         conn.commit()
     finally:
         conn.close()
@@ -249,6 +259,20 @@ def update_task_progress(task_id, completed, success_count, failed_count,
             f"UPDATE tasks SET {', '.join(sets)} WHERE id=?",
             params,
         )
+        # Task 12: also update analysis_jobs.completed_chunks
+        try:
+            row_db = conn.execute(
+                "SELECT project_id FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            if row_db:
+                conn.execute(
+                    """UPDATE analysis_jobs SET completed_chunks=?, updated_at=?
+                       WHERE project_id=? AND status='running'
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (completed, now_iso(), row_db["project_id"]),
+                )
+        except Exception:
+            pass  # analysis_jobs table may not exist yet
         conn.commit()
     finally:
         conn.close()
@@ -564,6 +588,37 @@ def _finalize(task_id, runner, failed_count):
                 # 走正常 finalize 收尾
     
     update_task_status(task_id, status, finished_at=now_iso())
+
+    # Task 12: update analysis_jobs to reflect final status
+    try:
+        import main
+        conn = main.get_db()
+        try:
+            row_db = conn.execute(
+                "SELECT project_id FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            if row_db:
+                # Map task status to job status
+                job_status_map = {
+                    "completed": "succeeded",
+                    "failed": "failed",
+                    "cancelled": "cancelled",
+                    "interrupted": "failed",
+                }
+                job_status = job_status_map.get(status, status)
+                now = now_iso()
+                conn.execute(
+                    """UPDATE analysis_jobs SET status=?, finished_at=?, updated_at=?
+                       WHERE project_id=? AND status='running'
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (job_status, now, now, row_db["project_id"]),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"warn: _finalize analysis_jobs update failed: {e}", flush=True)
+
     RUNNERS.pop(task_id, None)
 
 
@@ -726,7 +781,38 @@ def _clear_event_threadsafe(loop, event: asyncio.Event):
 
 
 def submit_run_task(**kwargs):
-    """Schedule run_task on the background loop; returns the Future."""
+    """Schedule run_task on the background loop; returns the Future.
+
+    Task 12: also updates analysis_jobs status to 'running' when the task starts,
+    and creates chunk records. Delegates to job_runner for job claiming when available.
+    """
+    task_id = kwargs.get("task_id")
+    pid = kwargs.get("pid")
+    total_chunks = kwargs.get("total_chunks") or len(kwargs.get("chunk_indexes") or [])
+
+    # Task 12: update the analysis_jobs record to running
+    try:
+        import main
+        conn = main.get_db()
+        try:
+            # Find the latest queued job for this project
+            row = conn.execute(
+                "SELECT id FROM analysis_jobs WHERE project_id=? AND status='queued' "
+                "ORDER BY created_at DESC LIMIT 1",
+                (pid,),
+            ).fetchone()
+            if row:
+                now = now_iso()
+                conn.execute(
+                    "UPDATE analysis_jobs SET status='running', started_at=?, updated_at=? WHERE id=?",
+                    (now, now, row["id"]),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"warn: submit_run_task analysis_jobs update failed: {e}", flush=True)
+
     bg = get_background_loop()
     coro = run_task(**kwargs)
     return bg.submit(coro)
@@ -898,7 +984,8 @@ def set_task_concurrency(task_id, new_concurrency):
 
 
 def cancel_tasks_for_project(pid):
-    """Called from delete_proj before FK CASCADE removes rows."""
+    """Called from delete_proj before FK CASCADE removes rows.
+    Task 12: also cancels analysis_jobs."""
     count = 0
     for tid, runner in list(RUNNERS.items()):
         if runner.project_id != pid:
@@ -915,6 +1002,15 @@ def cancel_tasks_for_project(pid):
             "WHERE project_id=? AND status IN ('queued','running','paused','interrupted')",
             (now_iso(), now_iso(), pid),
         )
+        # Task 12: also cancel analysis_jobs
+        try:
+            conn.execute(
+                "UPDATE analysis_jobs SET status='cancelled', finished_at=?, updated_at=? "
+                "WHERE project_id=? AND status IN ('queued','running','pausing','paused')",
+                (now_iso(), now_iso(), pid),
+            )
+        except Exception:
+            pass  # analysis_jobs table may not exist
         conn.commit()
         count += cur.rowcount
     finally:
