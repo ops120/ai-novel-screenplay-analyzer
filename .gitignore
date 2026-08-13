@@ -47,7 +47,6 @@ frontend/.vite/
 # 数据库（不提交到 Git）
 storymap.db
 storymap.db-journal
-*.db
 *.db-journal
 *.sqlite
 *.sqlite3
@@ -127,5 +126,5 @@ _ui_shot*.png
 # Superpowers brainstorming artifacts
 .superpowers/
 .claude/worktrees/
-*.db.bak
-*.db
+# 数据库备份（任何后缀变体，防止 git add -A 误加）
+*.db.*
