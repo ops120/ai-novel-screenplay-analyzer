@@ -131,7 +131,7 @@ async def stream_events(request: Request, project_id: str | None = Query(None)):
         conn = _get_db()
         try:
             row = conn.execute(
-                "SELECT COALESCE(MAX(cursor), 0) AS c FROM platform_events"
+                "SELECT COALESCE(MAX(cursor), 0) AS c FROM event_log"
             ).fetchone()
             last_id = row["c"] if row else 0
         finally:
