@@ -40,9 +40,12 @@ def _init_test_db(conn: sqlite3.Connection):
         "description TEXT NOT NULL DEFAULT ''"
         ")"
     )
-    # Call platform schema
+    # Call platform schema (creates analysis_jobs, result_sets, etc.)
     from platform_schema import init_platform_schema
     init_platform_schema(conn)
+    # Also create sources + source_versions tables
+    from repositories.sources import init_sources_schema
+    init_sources_schema(conn)
 
 
 class FakeNode:
@@ -86,17 +89,19 @@ class ResultPublishingTest(unittest.TestCase):
         # Create a source + source version for evidence validation
         self.source_id = "src_001"
         self.sv_id = "sv_001"
+        import time as _time
+        now_ts = int(_time.time())
         self.conn.execute(
-            "INSERT INTO source_documents (id, project_id, kind, title) "
+            "INSERT INTO sources (id, project_id, name, created_at) "
             "VALUES (?,?,?,?)",
-            (self.source_id, self.project_id, "manuscript", "Test Source"),
+            (self.source_id, self.project_id, "Test Source", now_ts),
         )
         self.conn.execute(
             "INSERT INTO source_versions "
-            "(id, source_id, version_no, content, content_hash, char_count) "
-            "VALUES (?,?,?,?,?,?)",
-            (self.sv_id, self.source_id, 1, "Hello world content",
-             "abc123hash", 20),
+            "(id, source_id, version_number, content_hash, text, char_count, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (self.sv_id, self.source_id, 1, "abc123hash", "Hello world content",
+             20, now_ts),
         )
         self.conn.commit()
 

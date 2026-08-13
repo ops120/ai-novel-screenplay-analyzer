@@ -34,6 +34,8 @@ def _init_test_db(conn: sqlite3.Connection):
     )
     from platform_schema import init_platform_schema
     init_platform_schema(conn)
+    from repositories.sources import init_sources_schema
+    init_sources_schema(conn)
 
 
 class FakeNode:

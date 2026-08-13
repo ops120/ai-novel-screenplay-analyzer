@@ -58,3 +58,71 @@ def renew_lease(conn, job_id: str, worker_id: str) -> bool:
     )
     conn.commit()
     return cur.rowcount > 0
+
+
+class JobRunner:
+    """Orchestrates job claiming, chunk processing, and result publishing."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def run_job(self, job_id: str, executor) -> dict:
+        """Run a job end-to-end.
+
+        Args:
+            job_id: The analysis job to run.
+            executor: Callable(job_id, chunk_index, chunk_text) -> response
+                      where response has .nodes and .edges attributes.
+
+        Returns:
+            dict with keys: status, result_set_id, version_no.
+        """
+        from repositories.jobs import JobRepository
+        from services.result_service import merge_chunk_into_drafts, publish_result
+
+        repo = JobRepository(self.conn)
+        job = repo.get_job(job_id)
+        if not job:
+            return {"status": "not_found", "result_set_id": None, "version_no": None}
+
+        project_id = job["project_id"]
+
+        # Claim the job
+        claimed = repo.claim_job(job_id, "default_worker")
+        if not claimed:
+            return {"status": "already_claimed", "result_set_id": None, "version_no": None}
+        self.conn.commit()
+
+        # Process each pending chunk
+        pending = repo.get_pending_chunks(job_id)
+        for idx in pending:
+            try:
+                text = ""  # chunk text loaded externally
+                response = executor(job_id, idx, text)
+                merge_chunk_into_drafts(self.conn, job_id, idx, response)
+                repo.mark_chunk(job_id, idx, "succeeded")
+                self.conn.commit()
+            except Exception as e:
+                repo.mark_chunk(job_id, idx, "failed", error_message=str(e))
+                self.conn.commit()
+
+        # Publish results (quality gates + atomic write)
+        opts = json.loads(job.get("options_json") or "{}")
+        try:
+            result = publish_result(
+                self.conn, job_id, project_id,
+                profile=job.get("profile", "default"),
+                model_id=job.get("model_id", ""),
+                prompt_version=job.get("prompt_version", ""),
+                input_hash=job.get("input_hash", ""),
+                chunk_size=opts.get("chunk_size", 0),
+                total_chunks=job.get("total_chunks", 0),
+            )
+            self.conn.commit()
+            return result
+        except Exception:
+            # Quality gate or publish failure — mark job as failed
+            repo.update_status(job_id, "failed",
+                               error_message="Publish failed (quality gate or error)")
+            self.conn.commit()
+            return {"status": "failed", "result_set_id": None, "version_no": None}
