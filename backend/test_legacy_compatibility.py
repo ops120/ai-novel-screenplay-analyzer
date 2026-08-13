@@ -11,6 +11,7 @@ Verifies that old /api/* routes delegate to platform state:
 import asyncio
 import json
 import os
+import secrets
 import sys
 import tempfile
 import unittest
@@ -73,7 +74,7 @@ class LegacyCompatibilityTest(unittest.TestCase):
         from fastapi.testclient import TestClient
         import main
         self.client = TestClient(main.app)
-        self.pid = _make_project(self.client, f"legacy-{id(self)}")
+        self.pid = _make_project(self.client, f"legacy-{secrets.token_hex(8)}")
         self.llm_id = _register_llm(self.client)
         self.text = _chunk_text(10000)
         r = _put_text(self.client, self.pid, self.text)
@@ -324,7 +325,7 @@ class LegacyCompatibilityTest(unittest.TestCase):
         finally:
             conn.close()
 
-        pid2 = _make_project(self.client, f"archive-{id(self)}")
+        pid2 = _make_project(self.client, f"archive-{secrets.token_hex(8)}")
         res = self.client.delete(f"/api/projects/{pid2}")
         self.assertEqual(res.status_code, 200, res.text)
 
@@ -386,7 +387,7 @@ class PlatformSchemaTest(unittest.TestCase):
         import main
         import platform_service
 
-        pid = _make_project(self.client, f"platform-{id(self)}")
+        pid = _make_project(self.client, f"platform-{secrets.token_hex(8)}")
         conn = main.get_db()
         try:
             job_id = platform_service.create_analysis_job(conn, pid, total_chunks=5, model_id="test")
@@ -408,7 +409,7 @@ class PlatformSchemaTest(unittest.TestCase):
         import main
         import platform_service
 
-        pid = _make_project(self.client, f"result-{id(self)}")
+        pid = _make_project(self.client, f"result-{secrets.token_hex(8)}")
         conn = main.get_db()
         try:
             rs_id = platform_service.publish_result_set(
@@ -438,7 +439,7 @@ class PlatformSchemaTest(unittest.TestCase):
         import main
         import platform_service
 
-        pid = _make_project(self.client, f"guard-{id(self)}")
+        pid = _make_project(self.client, f"guard-{secrets.token_hex(8)}")
 
         # Create active v1 job
         conn = main.get_db()
@@ -477,7 +478,7 @@ class ProgressRepositoryFromJobsTest(unittest.TestCase):
         from fastapi.testclient import TestClient
         import main
         self.client = TestClient(main.app)
-        self.pid = _make_project(self.client, f"prog-{id(self)}")
+        self.pid = _make_project(self.client, f"prog-{secrets.token_hex(8)}")
 
     def test_progress_from_analysis_jobs(self):
         """progress_repository.get_progress should read from analysis_jobs
